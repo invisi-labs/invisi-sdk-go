@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.7
+
+Upgrade the complete eight-module cohort together: root SDK, primitives, protocol, prover, rpc, session, ipp and paymentrouter. Internal requirements and isolated module checks target `v1.3.7`; the private examples use the same cohort.
+
+### IPP checkout return URLs
+
+- Add optional `ReturnURL` (`returnUrl`) to checkout inputs and payment sessions. Preserve it through merchant creation, HTTP 402 responses and subsequent session reads; reject a changed return URL after accepting the session.
+- Validate absolute return URLs, including application schemes, with a 2048-byte limit, valid escapes and HTTP host/port checks. Reject malformed values, whitespace and credential leakage, including escaped session tokens; merchant creation also rejects return URLs containing its API token.
+
+### Concurrent broadcaster validation
+
+- Add overlapping, reverse-response-order coverage for one shared broadcaster client across fee locks, estimates, signed quotes, submissions and status reads. Verify request identity, isolated quote context and defensive snapshots, including exact frozen-body retries after uncertain delivery.
+- Retain the v1.3.6 Core ABI, circuits, fee-lock model identifiers, authenticated resource pins, receiving-key format and stored session schema. No contract redeployment or database reset is required.
+
 ## 1.3.6
 
 Upgrade the complete eight-module cohort together: root SDK, primitives, protocol, prover, rpc, session, ipp and paymentrouter. Internal requirements and isolated module checks target `v1.3.6`; the private examples use the same cohort.
