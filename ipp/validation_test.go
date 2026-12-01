@@ -53,6 +53,66 @@ func TestStrictMessages(t *testing.T) {
 		}
 	}
 }
+
+func TestReturnURLValidation(t *testing.T) {
+	session, err := ParsePaymentSession(sessionJSON(), origin)
+	if err != nil || session.ReturnURL != nil {
+		t.Fatalf("omitted returnUrl: %v", err)
+	}
+	input, err := json.Marshal(CheckoutInput{IPPVersion: 1, Mode: Payment, Options: session.Options, ExpiresAt: session.ExpiresAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ParseCheckoutInput(input); err != nil || got.ReturnURL != nil {
+		t.Fatalf("omitted checkout returnUrl: %v", err)
+	}
+	const base = "http://merchant.example/"
+	limit := base + strings.Repeat("é", (2048-len(base))/2)
+	for _, test := range []struct {
+		name string
+		url  any
+		ok   bool
+	}{
+		{"HTTP with query and fragment", base + "orders/1?from=checkout#status", true},
+		{"custom scheme", "merchant-app://orders/1", true},
+		{"2048 UTF-8 bytes", limit, true},
+		{"2049 UTF-8 bytes", limit + "a", false},
+		{"null", nil, false},
+		{"empty", "", false},
+		{"relative", "/orders/1", false},
+		{"bare scheme", "merchant-app:", false},
+		{"missing HTTP host", "http:///orders/1", false},
+		{"maximum port", "http://merchant.example:65535/orders/1", true},
+		{"out-of-range port", "http://merchant.example:65536/orders/1", false},
+		{"invalid IP literal", "http://[invalid]/orders/1", false},
+		{"IPv4", "http://127.0.0.1/orders/1", true},
+		{"IPv6", "http://[2001:0db8::1]/orders/1", true},
+		{"out-of-range IPv4", "http://127.0.0.999/orders/1", false},
+		{"IPv4 shorthand", "http://127.1/orders/1", false},
+		{"scoped IPv6", "https://[fe80::1%25en0]/orders/1", false},
+		{"escaped host", "https://%65xample.com/orders/1", false},
+		{"Unicode whitespace", base + "orders/\u00a01", false},
+		{"malformed escape", base + "orders/1?value=%zz", false},
+		{"valid escaped byte", base + "orders/%FF", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			value, err := json.Marshal(test.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			field := `{"returnUrl":` + string(value) + `,`
+			gotInput, inputErr := ParseCheckoutInput([]byte(field + string(input[1:])))
+			gotSession, sessionErr := ParsePaymentSession([]byte(field+string(sessionJSON()[1:])), origin)
+			if (inputErr == nil) != test.ok || (sessionErr == nil) != test.ok {
+				t.Fatalf("unexpected validation: checkout %v, session %v", inputErr, sessionErr)
+			}
+			if test.ok && (gotInput.ReturnURL == nil || gotSession.ReturnURL == nil || *gotInput.ReturnURL != test.url || *gotSession.ReturnURL != test.url) {
+				t.Fatal("returnUrl was not preserved")
+			}
+		})
+	}
+}
+
 func TestCheckoutAndUnsafeURLs(t *testing.T) {
 	u, e := CreateCheckoutURL(origin+"/custom/session?route=one", "EXAMPLE_SESSION_TOKEN", "https://dapp.invisipay.fi/checkout")
 	if e != nil {

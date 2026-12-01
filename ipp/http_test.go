@@ -133,20 +133,48 @@ func TestImmutableTermsAndTerminalReceipt(t *testing.T) {
 }
 func TestMerchantReplayAndPaymentRequired(t *testing.T) {
 	s, _ := ParsePaymentSession(sessionJSON(), origin)
+	returnURL := "http://merchant.test/orders/1#result"
+	s.ReturnURL = &returnURL
 	u, _ := CreateCheckoutURL(origin+"/session", "SESSION_TOKEN", "https://dapp.invisipay.fi/checkout")
 	co := &Checkout{IPPVersion: 1, Type: "checkout", SessionURL: origin + "/session", CheckoutURL: u, ExpiresAt: s.ExpiresAt}
 	res, e := PaymentRequiredResponse(s, co)
 	if e != nil {
 		t.Fatal(e)
 	}
-	c, e := ClientFromPaymentRequired(res, HTTPOptions{})
-	if e != nil || c == nil {
+	reads := 0
+	c, e := ClientFromPaymentRequired(res, HTTPOptions{HTTPClient: &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != co.SessionURL {
+			t.Fatal("unexpected session URL", r.URL)
+		}
+		reads++
+		out := clone(s)
+		if reads == 2 {
+			changed := "http://merchant.test/orders/2"
+			out.ReturnURL = &changed
+		}
+		b, _ := json.Marshal(out)
+		return response(200, b), nil
+	})}})
+	if e != nil {
 		t.Fatal(e)
 	}
-	input := CheckoutInput{IPPVersion: 1, Mode: Payment, Options: s.Options, ExpiresAt: s.ExpiresAt}
+	if c.session.ReturnURL == nil || *c.session.ReturnURL != returnURL {
+		t.Fatal("402 did not preserve returnUrl")
+	}
+	if session, err := c.ReadSession(context.Background()); err != nil || session.ReturnURL == nil || *session.ReturnURL != returnURL {
+		t.Fatalf("GET did not preserve returnUrl: %v", err)
+	}
+	if _, err := c.ReadSession(context.Background()); err == nil {
+		t.Fatal("returnUrl changed after the first read")
+	}
+	input := CheckoutInput{IPPVersion: 1, Mode: Payment, Options: s.Options, ExpiresAt: s.ExpiresAt, ReturnURL: &returnURL}
 	h := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host != "merchant.test" || r.Method != "POST" || r.Header.Get("Idempotency-Key") != "create-key" {
 			t.Fatal("wrong creation")
+		}
+		var sent CheckoutInput
+		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil || sent.ReturnURL == nil || *sent.ReturnURL != returnURL {
+			t.Fatalf("creation did not send returnUrl: %v", err)
 		}
 		b, _ := json.Marshal(co)
 		return response(201, b), nil
@@ -157,6 +185,42 @@ func TestMerchantReplayAndPaymentRequired(t *testing.T) {
 	}
 	if _, e = m.CreateCheckout(context.Background(), input, "create-key"); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestReturnURLRejectsSessionCredential(t *testing.T) {
+	const sessionURL, token = origin + "/session", "SESSION_TOKEN"
+	checkoutURL, err := CreateCheckoutURL(sessionURL, token, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range []string{
+		"http://merchant.test/orders/" + token,
+		"merchant-app://orders/1#%53ESSION_TOKEN",
+	} {
+		s, err := ParsePaymentSession(sessionJSON(), origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.ReturnURL = &address
+		checkout := &Checkout{IPPVersion: 1, Type: "checkout", SessionURL: sessionURL, CheckoutURL: checkoutURL, ExpiresAt: s.ExpiresAt}
+		if _, err = PaymentRequiredResponse(s, checkout); err == nil {
+			t.Fatal("402 included a credential in returnUrl")
+		}
+		body, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			return response(200, body), nil
+		})}
+		c, err := NewClient(ClientOptions{SessionURL: sessionURL, Token: token, HTTPClient: h})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = c.ReadSession(context.Background()); err == nil {
+			t.Fatal("read accepted a credential in returnUrl")
+		}
 	}
 }
 

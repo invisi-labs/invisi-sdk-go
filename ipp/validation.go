@@ -109,7 +109,7 @@ func ParsePaymentSession(data []byte, origin string) (*PaymentSession, error) {
 	if e != nil {
 		return nil, e
 	}
-	s, e := object(v, "ippVersion type mode sessionId status merchant options activeRequestId createdAt expiresAt links failureReason receipt evidenceStatus exceptionSummary", "description")
+	s, e := object(v, "ippVersion type mode sessionId status merchant options activeRequestId createdAt expiresAt links failureReason receipt evidenceStatus exceptionSummary", "description returnUrl")
 	if e != nil || !header(s, "payment_session") || !mode(s["mode"]) || !text(s["sessionId"]) || !status(s, true) || !validOptions(s["options"], s["mode"]) {
 		return nil, invalid()
 	}
@@ -118,6 +118,9 @@ func ParsePaymentSession(data []byte, origin string) (*PaymentSession, error) {
 		return nil, invalid()
 	}
 	if d, ok := s["description"]; ok && !text(d) {
+		return nil, invalid()
+	}
+	if address, ok := s["returnUrl"]; ok && !validReturnURL(address) {
 		return nil, invalid()
 	}
 	if !timestamp(s["createdAt"]) || !timestamp(s["expiresAt"]) || !before(s["createdAt"], s["expiresAt"]) {
@@ -282,11 +285,14 @@ func ParseCheckoutInput(data []byte) (*CheckoutInput, error) {
 	if e != nil {
 		return nil, e
 	}
-	c, e := object(v, "ippVersion mode options expiresAt", "description")
+	c, e := object(v, "ippVersion mode options expiresAt", "description returnUrl")
 	if e != nil || c["ippVersion"] != json.Number("1") || !mode(c["mode"]) || !validOptions(c["options"], c["mode"]) || !timestamp(c["expiresAt"]) {
 		return nil, invalid()
 	}
 	if d, ok := c["description"]; ok && !text(d) {
+		return nil, invalid()
+	}
+	if address, ok := c["returnUrl"]; ok && !validReturnURL(address) {
 		return nil, invalid()
 	}
 	return decodeTyped[CheckoutInput](c)

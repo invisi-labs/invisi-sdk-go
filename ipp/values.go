@@ -7,8 +7,10 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -76,6 +78,55 @@ func network(v any) bool {
 }
 
 var secretKey = regexp.MustCompile(`(?i)token|secret|key|opening|credential|authorization`)
+var numericReturnHost = regexp.MustCompile(`(?i)(^|\.)([0-9]+|0x[0-9a-f]*)\.?$`)
+
+func validReturnURL(v any) bool {
+	s, ok := v.(string)
+	if !ok || len(s) > 2048 || !text(s) || strings.ContainsFunc(s, func(r rune) bool {
+		return r == '\\' || r == '\ufeff' || unicode.IsSpace(r)
+	}) {
+		return false
+	}
+	if _, err := url.PathUnescape(s); err != nil {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || !u.IsAbs() || len(s) == len(u.Scheme)+1 {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return true
+	}
+	host := u.Hostname()
+	if host == "" {
+		return false
+	}
+	_, authority, _ := strings.Cut(s, "://")
+	if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+		authority = authority[:end]
+	}
+	if strings.Contains(authority[strings.LastIndexByte(authority, '@')+1:], "%") {
+		return false
+	}
+	if numericReturnHost.MatchString(host) {
+		ip, err := netip.ParseAddr(strings.TrimSuffix(host, "."))
+		return err == nil && ip.Is4()
+	}
+	return true
+}
+
+func returnURLWithoutSecret(address *string, secret string) bool {
+	if address == nil {
+		return true
+	}
+	decoded, err := url.PathUnescape(*address)
+	return err == nil && !strings.Contains(*address, secret) && !strings.Contains(decoded, secret)
+}
 
 func ValidateAPIURL(s, origin string) error {
 	if !text(s) {

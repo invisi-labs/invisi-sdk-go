@@ -265,7 +265,7 @@ func (c *Client) sessionLinksSafe(s *PaymentSession, creditSharedKey string) boo
 	for _, secret := range secrets {
 		if !noSecret(c.url, secret) || !noSecret(s.Links.Confirm.Href, secret) ||
 			s.Links.Request != nil && !noSecret(s.Links.Request.Href, secret) ||
-			c.requestURL != "" && !noSecret(c.requestURL, secret) {
+			c.requestURL != "" && !noSecret(c.requestURL, secret) || !returnURLWithoutSecret(s.ReturnURL, secret) {
 			return false
 		}
 	}
@@ -281,7 +281,7 @@ func (c *Client) acceptSession(s *PaymentSession) error {
 	}
 	old := c.session
 	if old != nil {
-		if old.SessionID != s.SessionID || old.Mode != s.Mode || old.CreatedAt != s.CreatedAt || old.ExpiresAt != s.ExpiresAt || !same(old.Merchant, s.Merchant) || !same(old.Description, s.Description) || !same(old.Options, s.Options) || old.ActiveRequestID != nil && !same(old.ActiveRequestID, s.ActiveRequestID) {
+		if old.SessionID != s.SessionID || old.Mode != s.Mode || old.CreatedAt != s.CreatedAt || old.ExpiresAt != s.ExpiresAt || !same(old.Merchant, s.Merchant) || !same(old.Description, s.Description) || !same(old.ReturnURL, s.ReturnURL) || !same(old.Options, s.Options) || old.ActiveRequestID != nil && !same(old.ActiveRequestID, s.ActiveRequestID) {
 			return invalid()
 		}
 		if (old.Status == "succeeded" || old.Status == "failed") && (old.Status != s.Status || !same(old.FailureReason, s.FailureReason)) {
@@ -539,6 +539,9 @@ func (m *MerchantClient) CreateCheckout(ctx context.Context, value CheckoutInput
 	if e != nil {
 		return nil, e
 	}
+	if !returnURLWithoutSecret(input.ReturnURL, m.token) {
+		return nil, invalid()
+	}
 	b, _, e = m.http.send(ctx, m.url, m.token, "POST", input, key, 200, 201)
 	if e != nil {
 		return nil, e
@@ -580,6 +583,12 @@ func PaymentRequiredResponse(s *PaymentSession, c *Checkout) (*http.Response, er
 	}
 	if session.ExpiresAt != co.ExpiresAt || session.Status == "succeeded" || session.Status == "failed" {
 		return nil, invalid()
+	}
+	if session.ReturnURL != nil {
+		entry, err := ParseCheckoutEntry(co.CheckoutURL)
+		if err != nil || !returnURLWithoutSecret(session.ReturnURL, entry.Token) {
+			return nil, invalid()
+		}
 	}
 	return &http.Response{StatusCode: 402, Header: http.Header{"Content-Type": []string{"application/json"}, "Cache-Control": []string{"no-store"}, "Link": []string{"<" + co.SessionURL + ">; rel=\"ipp-session\", <" + co.CheckoutURL + ">; rel=\"ipp-checkout\""}}, Body: io.NopCloser(bytes.NewReader(b))}, nil
 }

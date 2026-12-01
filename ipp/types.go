@@ -60,6 +60,7 @@ type PaymentSession struct {
 	Status           string           `json:"status"`
 	Merchant         Merchant         `json:"merchant"`
 	Description      *string          `json:"description,omitempty"`
+	ReturnURL        *string          `json:"returnUrl,omitempty"`
 	Options          []Option         `json:"options"`
 	ActiveRequestID  *string          `json:"activeRequestId"`
 	CreatedAt        string           `json:"createdAt"`
@@ -81,6 +82,7 @@ type CheckoutInput struct {
 	IPPVersion  int      `json:"ippVersion"`
 	Mode        Mode     `json:"mode"`
 	Description *string  `json:"description,omitempty"`
+	ReturnURL   *string  `json:"returnUrl,omitempty"`
 	Options     []Option `json:"options"`
 	ExpiresAt   string   `json:"expiresAt"`
 }
