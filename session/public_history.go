@@ -293,13 +293,37 @@ func (h *PublicHistory) PruneBefore(ctx context.Context, block uint64) error {
 	})
 }
 func (h *PublicHistory) checkCanonical(ctx context.Context, v PublicHistoryState) error {
-	for _, r := range v.Coverage {
-		head, e := h.options.Provider.HeaderByNumber(ctx, new(big.Int).SetUint64(r.Block.Number))
-		if e != nil {
-			return e
+	for offset := 0; offset < len(v.Coverage); offset += 20 {
+		ranges := v.Coverage[offset:min(offset+20, len(v.Coverage))]
+		numbers := make([]*big.Int, len(ranges))
+		for i, r := range ranges {
+			numbers[i] = new(big.Int).SetUint64(r.Block.Number)
 		}
-		if head == nil || head.Hash() != r.Block.Hash {
-			e = updatePublicHistory(ctx, h.options.Store, h.key, func(s *PublicHistoryState) error {
+		var headers []*types.Header
+		var err error
+		if len(numbers) == 1 {
+			var head *types.Header
+			head, err = h.options.Provider.HeaderByNumber(ctx, numbers[0])
+			headers = []*types.Header{head}
+		} else {
+			headers, err = readCanonicalHeaders(ctx, h.options.Provider, numbers)
+		}
+		if err != nil {
+			return err
+		}
+		if len(headers) != len(numbers) {
+			return errors.New("incomplete canonical history headers")
+		}
+		for i, head := range headers {
+			if head == nil || head.Number == nil || head.Number.Cmp(numbers[i]) != 0 {
+				return errors.New("invalid canonical history header")
+			}
+		}
+		for i, r := range ranges {
+			if headers[i].Hash() == r.Block.Hash {
+				continue
+			}
+			err = updatePublicHistory(ctx, h.options.Store, h.key, func(s *PublicHistoryState) error {
 				if s.Generation != v.Generation {
 					return errors.New("public history generation changed")
 				}
@@ -308,8 +332,8 @@ func (h *PublicHistory) checkCanonical(ctx context.Context, v PublicHistoryState
 				s.Pages = nil
 				return nil
 			})
-			if e != nil {
-				return e
+			if err != nil {
+				return err
 			}
 			return ErrPublicHistoryReorg
 		}

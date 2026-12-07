@@ -37,7 +37,16 @@ func (c *ProtocolRpcClient) canonical(ctx context.Context, remote CanonicalBlock
 	return b, nil
 }
 func (c *ProtocolRpcClient) GetStatus(ctx context.Context, context DeploymentContext) (ProtocolDataStatus, error) {
-	return c.readStatus(ctx, context, true)
+	status, err := c.readStatus(ctx, context, true)
+	if err == nil && status.Finality != nil {
+		status.Finality = authenticateFinality(ctx, c.provider, status.Finality)
+	}
+	return status, err
+}
+
+func (c *ProtocolRpcClient) GetIndexedHead(ctx context.Context, scope DeploymentContext) (*CanonicalBlock, error) {
+	status, err := c.readStatus(ctx, scope, true)
+	return status.IndexedHead, err
 }
 func (c *ProtocolRpcClient) readStatus(ctx context.Context, context DeploymentContext, checkCanonical bool) (ProtocolDataStatus, error) {
 	if c.provider == nil {
@@ -84,7 +93,7 @@ func (c *ProtocolRpcClient) readStatus(ctx context.Context, context DeploymentCo
 	}
 	var finality *ChainFinality
 	if response.Finality != nil {
-		finality, e = checkedFinality(ctx, c.provider, response.Finality)
+		finality, e = parseFinality(response.Finality)
 		if e != nil {
 			return ProtocolDataStatus{}, e
 		}

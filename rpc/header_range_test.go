@@ -48,6 +48,10 @@ func rangeFixture(t testing.TB, mode string) (*TrustedProvider, *atomic.Int64, *
 		json.NewDecoder(r.Body).Decode(&raw)
 		if len(raw) > 0 && raw[0] == '[' {
 			live.Add(1)
+			if mode == "no-batch" {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 			var qs []struct {
 				ID     uint64
 				Method string
@@ -64,6 +68,24 @@ func rangeFixture(t testing.TB, mode string) (*TrustedProvider, *atomic.Int64, *
 				out[i] = map[string]any{"jsonrpc": "2.0", "id": q.ID, "result": trustedResponse{APIVersion: "v1", ProtocolVersion: "1", Deployment: d, Header: h, HeaderHash: h.Hash()}}
 			}
 			json.NewEncoder(w).Encode(out)
+			return
+		}
+		if mode == "no-batch" {
+			live.Add(1)
+			var q struct {
+				ID     uint64
+				Method string
+				Params []trustedRequest
+			}
+			json.Unmarshal(raw, &q)
+			if q.Method != "invisi_readChainState" {
+				t.Errorf("wrong single header query: %s", raw)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			n, _ := new(big.Int).SetString(q.Params[0].Block[2:], 16)
+			h := chain[n.Int64()]
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q.ID, "result": trustedResponse{APIVersion: "v1", ProtocolVersion: "1", Deployment: d, Header: h, HeaderHash: h.Hash()}})
 			return
 		}
 		var q struct {
@@ -326,5 +348,18 @@ func TestHeaderRangeRejectsZeroValuedOptionalGaps(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCanonicalHeaderBatchUsesLiveReadsAndFallsBackOnRefusal(t *testing.T) {
+	for mode, requests := range map[string]int64{"ok": 1, "no-batch": 3} {
+		t.Run(mode, func(t *testing.T) {
+			p, indexed, live := rangeFixture(t, mode)
+			headers, err := p.CanonicalHeadersByNumber(t.Context(), headerNumbers(2))
+			if err != nil || len(headers) != 2 || headers[0].Number.Int64() != 1 ||
+				headers[1].Number.Int64() != 2 || indexed.Load() != 0 || live.Load() != requests {
+				t.Fatalf("unexpected live headers: %v (indexed=%d, live=%d)", err, indexed.Load(), live.Load())
+			}
+		})
 	}
 }

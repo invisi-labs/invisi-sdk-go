@@ -124,17 +124,25 @@ func TestIndexerFinalityCannotPromotePrimaryUnsupported(t *testing.T) {
 	claimed := ChainFinality{Latest: FinalityHead{Status: FinalityAvailable, Block: &block}, Safe: FinalityHead{Status: FinalityAvailable, Block: &block}, Finalized: FinalityHead{Status: FinalityAvailable, Block: &block}}
 	raw, _ := json.Marshal(claimed)
 	f := finalityChainFixture{&finalityFixture{tags: map[int64]*types.Header{10: h}, err: ErrFinalityUnsupported}}
-	got, err := checkedFinality(context.Background(), f, raw)
-	if err != nil || got.Finalized.Status != FinalityUnsupported || got.Finalized.Block != nil {
-		t.Fatalf("indexer promoted primary: %+v %v", got, err)
+	parsed, err := parseFinality(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := authenticateFinality(context.Background(), f, parsed)
+	if got.Finalized.Status != FinalityUnsupported || got.Finalized.Block != nil {
+		t.Fatalf("indexer promoted primary: %+v", got)
 	}
 	for _, tag := range []int64{-3, -4, -2} {
 		f.tags[tag] = h
 	}
 	f.err = nil
-	got, err = checkedFinality(context.Background(), f, raw)
-	if err != nil || got.Finalized.Status != FinalityAvailable {
-		t.Fatal(got, err)
+	parsed, err = parseFinality(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = authenticateFinality(context.Background(), f, parsed)
+	if got.Finalized.Status != FinalityAvailable {
+		t.Fatal(got)
 	}
 }
 

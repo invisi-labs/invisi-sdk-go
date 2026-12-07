@@ -62,7 +62,7 @@ func (c *ProtocolRpcClient) GetMemberships(ctx context.Context, scope Deployment
 			g.root = &root
 		}
 	}
-	if _, err = c.GetStatus(ctx, scope); err != nil {
+	if _, err = c.GetIndexedHead(ctx, scope); err != nil {
 		return nil, err
 	}
 	if _, err = c.canonical(ctx, block); err != nil {

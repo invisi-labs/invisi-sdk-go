@@ -6,7 +6,7 @@ import (
 )
 
 // GetHistoryUpdates reads both discovery streams with one independently checked
-// deployment/status/finality observation. The observation is local to this call;
+// deployment and indexed head. The observation is local to this call;
 // both streams retain their numeric canonical anchor checks. No consumption,
 // revocation, membership or future operation reads are cached by this method.
 func (c *ProtocolRpcClient) GetHistoryUpdates(ctx context.Context, scope DeploymentContext, r ProtocolUpdateRange) (ProtocolNoteUpdates, ProtocolCreditUpdates, error) {

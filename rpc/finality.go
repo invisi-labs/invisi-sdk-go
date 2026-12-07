@@ -234,7 +234,7 @@ func RequireFinality(ctx context.Context, p HeaderProvider, tag FinalityTag) (Ca
 	return *head.Block, nil
 }
 
-func checkedFinality(ctx context.Context, p ChainProvider, raw json.RawMessage) (*ChainFinality, error) {
+func parseFinality(raw json.RawMessage) (*ChainFinality, error) {
 	var value map[string]json.RawMessage
 	if json.Unmarshal(raw, &value) != nil || len(value) != 3 {
 		return nil, errors.New("invalid RPC finality")
@@ -261,6 +261,10 @@ func checkedFinality(ctx context.Context, p ChainProvider, raw json.RawMessage) 
 	if !orderedFinality(claimed) {
 		return nil, errors.New("inconsistent RPC finality ordering")
 	}
+	return &claimed, nil
+}
+
+func authenticateFinality(ctx context.Context, p ChainProvider, claimed *ChainFinality) *ChainFinality {
 	own := ReadChainFinality(ctx, p)
 	for tag, head := range map[FinalityTag]*FinalityHead{FinalityLatest: &claimed.Latest, FinalitySafe: &claimed.Safe, FinalityFinalized: &claimed.Finalized} {
 		if head.Status != FinalityAvailable {
@@ -283,5 +287,5 @@ func checkedFinality(ctx context.Context, p ChainProvider, raw json.RawMessage) 
 			*head = FinalityHead{Status: FinalityInconsistent}
 		}
 	}
-	return &claimed, nil
+	return claimed
 }

@@ -23,6 +23,21 @@ func publicPageHeaders(ctx context.Context, provider publicHeaderProvider, q Blo
 	if batch, ok := provider.(publicBatchHeaderProvider); ok {
 		return batch.HeadersByNumber(ctx, numbers)
 	}
+	return readPublicHeaders(ctx, provider, numbers)
+}
+
+type canonicalBatchHeaderProvider interface {
+	CanonicalHeadersByNumber(context.Context, []*big.Int) ([]*types.Header, error)
+}
+
+func readCanonicalHeaders(ctx context.Context, provider publicHeaderProvider, numbers []*big.Int) ([]*types.Header, error) {
+	if batch, ok := provider.(canonicalBatchHeaderProvider); ok {
+		return batch.CanonicalHeadersByNumber(ctx, numbers)
+	}
+	return readPublicHeaders(ctx, provider, numbers)
+}
+
+func readPublicHeaders(ctx context.Context, provider publicHeaderProvider, numbers []*big.Int) ([]*types.Header, error) {
 	headers := make([]*types.Header, len(numbers))
 	for offset := 0; offset < len(numbers); offset += 8 {
 		end := min(offset+8, len(numbers))

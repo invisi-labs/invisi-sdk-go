@@ -71,14 +71,14 @@ type ScanOptions struct {
 }
 
 func (s *WalletSession) historyTarget(ctx context.Context, o ScanOptions) (protocolrpc.CanonicalBlock, *protocolrpc.CanonicalBlock, error) {
-	status, e := s.rpc.GetStatus(ctx, s.protocol.Context())
+	indexedHead, e := s.rpc.GetIndexedHead(ctx, s.protocol.Context())
 	if e != nil {
 		return protocolrpc.CanonicalBlock{}, nil, e
 	}
-	if status.IndexedHead == nil {
+	if indexedHead == nil {
 		return protocolrpc.CanonicalBlock{}, nil, errors.New("Protocol RPC has not indexed deployment")
 	}
-	target := *status.IndexedHead
+	target := *indexedHead
 	if o.ToBlock != nil {
 		if *o.ToBlock > target.Number {
 			return target, nil, errors.New("requested range exceeds indexed head")

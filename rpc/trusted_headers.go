@@ -16,16 +16,10 @@ import (
 // HeaderByNumber. No result is cached; callers must still fence page commits
 // with a fresh canonical anchor. Mutable tags are deliberately not supported.
 func (p *TrustedProvider) HeadersByNumber(ctx context.Context, numbers []*big.Int) ([]*types.Header, error) {
-	params := make([]any, len(numbers))
-	for i, n := range numbers {
-		if n == nil || n.Sign() < 0 {
+	for _, n := range numbers {
+		if n == nil || !n.IsUint64() {
 			return nil, errors.New("batch headers require numeric blocks")
 		}
-		block, err := trustedBlock(n)
-		if err != nil {
-			return nil, err
-		}
-		params[i] = []any{trustedRequest{Kind: "header", Block: block}}
 	}
 	if len(numbers) > 0 {
 		consecutive := true
@@ -46,12 +40,41 @@ func (p *TrustedProvider) HeadersByNumber(ctx context.Context, numbers []*big.In
 			}
 		}
 	}
+	return p.CanonicalHeadersByNumber(ctx, numbers)
+}
+
+func (p *TrustedProvider) CanonicalHeadersByNumber(ctx context.Context, numbers []*big.Int) ([]*types.Header, error) {
+	params := make([]any, len(numbers))
+	for i, n := range numbers {
+		if n == nil || !n.IsUint64() {
+			return nil, errors.New("batch headers require numeric blocks")
+		}
+		block, err := trustedBlock(n)
+		if err != nil {
+			return nil, err
+		}
+		params[i] = []any{trustedRequest{Kind: "header", Block: block}}
+	}
 	headers := make([]*types.Header, 0, len(numbers))
 	for start := 0; start < len(params); start += maxBatchCalls {
 		end := min(start+maxBatchCalls, len(params))
 		rows, err := p.client.callBatch(ctx, p.scope.ChainID, "invisi_readChainState", params[start:end])
 		if err != nil {
-			return nil, err
+			var remote *ProtocolRpcError
+			var httpError *HTTPError
+			if !(errors.As(err, &remote) && (remote.Code == -32601 || remote.Code == -32602 || remote.Code == -32004)) &&
+				!(errors.As(err, &httpError) && (httpError.StatusCode == 400 || httpError.StatusCode == 405 || httpError.StatusCode == 413 || httpError.StatusCode == 501)) {
+				return nil, err
+			}
+			singles := make([]*types.Header, len(numbers))
+			for i, n := range numbers {
+				h, e := p.HeaderByNumber(ctx, n)
+				if e != nil {
+					return nil, e
+				}
+				singles[i] = h
+			}
+			return singles, nil
 		}
 		for i, raw := range rows {
 			var out trustedResponse

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/ethereum/go-ethereum/common"
@@ -20,9 +21,13 @@ type membershipBatchProvider struct {
 	testProvider
 	reorganized     *atomic.Bool
 	rootReorganized *atomic.Bool
+	chainReads      *atomic.Int32
+	delay           *time.Duration
 }
 
 func (p membershipBatchProvider) HeaderByNumber(ctx context.Context, n *big.Int) (*types.Header, error) {
+	p.chainReads.Add(1)
+	time.Sleep(*p.delay)
 	h, err := p.testProvider.HeaderByNumber(ctx, n)
 	copy := types.CopyHeader(h)
 	if n != nil && n.Uint64() == 9 {
@@ -45,7 +50,8 @@ type membershipBatchFixture struct {
 	scope                                         DeploymentContext
 	block                                         CanonicalBlock
 	inputs                                        []MembershipInput
-	status, roots, proofs                         atomic.Int32
+	status, roots, proofs, chainReads             atomic.Int32
+	delay                                         time.Duration
 	corrupt, reorgAfterProof, reorganized         atomic.Bool
 }
 
@@ -95,7 +101,11 @@ func newMembershipBatchFixture(t testing.TB) *membershipBatchFixture {
 		switch q.Method {
 		case "invisi_getStatus":
 			f.status.Add(1)
-			out = map[string]any{"apiVersion": "v1", "protocolVersion": "1", "deployment": d, "indexedHead": f.block}
+			out = map[string]any{"apiVersion": "v1", "protocolVersion": "1", "deployment": d, "indexedHead": f.block, "finality": ChainFinality{
+				Latest:    FinalityHead{Status: FinalityAvailable, Block: &f.block},
+				Safe:      FinalityHead{Status: FinalityAvailable, Block: &f.block},
+				Finalized: FinalityHead{Status: FinalityAvailable, Block: &f.block},
+			}}
 		case "invisi_getRoots":
 			f.roots.Add(1)
 			out = []rootAnchor{responseAnchor}
@@ -124,7 +134,7 @@ func newMembershipBatchFixture(t testing.TB) *membershipBatchFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.client = c.WithProvider(membershipBatchProvider{testProvider{h}, &f.reorganized, &f.rootReorganized})
+	f.client = c.WithProvider(membershipBatchProvider{testProvider{h}, &f.reorganized, &f.rootReorganized, &f.chainReads, &f.delay})
 	return f
 }
 
@@ -186,6 +196,7 @@ func BenchmarkMembershipBatch(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			f := newMembershipBatchFixture(b)
+			f.delay = 2 * time.Millisecond
 			b.ResetTimer()
 			for range b.N {
 				if batch {
@@ -202,6 +213,8 @@ func BenchmarkMembershipBatch(b *testing.B) {
 			}
 			b.ReportMetric(float64(f.status.Load())/float64(b.N), "status/op")
 			b.ReportMetric(float64(f.roots.Load())/float64(b.N), "roots/op")
+			b.ReportMetric(float64(f.chainReads.Load())/float64(b.N), "headers/op")
+			b.ReportMetric(float64(f.status.Load()+f.roots.Load()+f.proofs.Load())/float64(b.N), "indexer/op")
 		})
 	}
 }
@@ -213,5 +226,21 @@ func TestMembershipBatchEndFencesOlderRootAnchor(t *testing.T) {
 	got, err := f.client.GetMemberships(context.Background(), f.scope, f.inputs, f.block)
 	if err == nil || len(got) != 0 {
 		t.Fatal("older root anchor changed while fixed target stayed unchanged", err)
+	}
+}
+
+func TestIndexedHeadUsesNumericHeaderWithoutFinalityProbes(t *testing.T) {
+	f := newMembershipBatchFixture(t)
+	head, err := f.client.GetIndexedHead(t.Context(), f.scope)
+	if err != nil || head == nil || *head != f.block || f.chainReads.Load() != 1 {
+		t.Fatalf("unexpected indexed head or chain probes: %v, %v, %d", head, err, f.chainReads.Load())
+	}
+	status, err := f.client.GetStatus(t.Context(), f.scope)
+	if err != nil || status.Finality == nil || status.Finality.Finalized.Status != FinalityAvailable || f.chainReads.Load() != 11 {
+		t.Fatalf("explicit finality checks were lost: %+v, %v, %d", status, err, f.chainReads.Load())
+	}
+	f.reorganized.Store(true)
+	if _, err := f.client.GetIndexedHead(t.Context(), f.scope); err == nil {
+		t.Fatal("accepted a stale indexed head")
 	}
 }
