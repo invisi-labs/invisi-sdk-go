@@ -5,10 +5,10 @@ go 1.26.1
 require (
 	github.com/consensys/gnark-crypto v0.19.2
 	github.com/ethereum/go-ethereum v1.17.2
-	github.com/invisi-labs/invisi-sdk-go/primitives v1.3.7
-	github.com/invisi-labs/invisi-sdk-go/protocol v1.3.7
-	github.com/invisi-labs/invisi-sdk-go/prover v1.3.7
-	github.com/invisi-labs/invisi-sdk-go/rpc v1.3.7
+	github.com/invisi-labs/invisi-sdk-go/primitives v1.3.8
+	github.com/invisi-labs/invisi-sdk-go/protocol v1.3.8
+	github.com/invisi-labs/invisi-sdk-go/prover v1.3.8
+	github.com/invisi-labs/invisi-sdk-go/rpc v1.3.8
 )
 
 require (

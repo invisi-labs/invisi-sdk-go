@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.8
+
+Upgrade the complete eight-module cohort together: root SDK, primitives, protocol, prover, rpc, session, ipp and paymentrouter. Internal requirements and isolated module checks target `v1.3.8`; the private examples use the same cohort.
+
+### Fewer synchronization RPC round trips
+
+- Read the indexed head with a numeric canonical-header check during history target selection and membership reads, avoiding unrelated finality probes. Explicit status reads still authenticate reported finality against the primary provider.
+- Batch fresh canonical reads for retained public-history coverage anchors in groups of up to 20. Validate complete, correctly numbered responses and rewind retained coverage when a canonical anchor changes.
+- Add live canonical-header batching to the trusted provider, with individual reads when the endpoint explicitly refuses batching. Retain fresh canonical fences and reject stale indexed heads or malformed responses.
+- Retain the v1.3.7 Core ABI, circuits, fee-lock model identifiers, authenticated resource pins, receiving-key format and stored session schema. No contract redeployment or database reset is required.
+
 ## 1.3.7
 
 Upgrade the complete eight-module cohort together: root SDK, primitives, protocol, prover, rpc, session, ipp and paymentrouter. Internal requirements and isolated module checks target `v1.3.7`; the private examples use the same cohort.
