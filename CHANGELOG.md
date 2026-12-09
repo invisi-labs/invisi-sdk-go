@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.10
+
+Upgrade the complete eight-module cohort together: root SDK, primitives, protocol, prover, rpc, session, ipp and paymentrouter. Internal requirements and isolated module checks target `v1.3.10`; the private examples use the same cohort. The Go SDK intentionally skips v1.3.9.
+
+### Reuse synchronization observations
+
+- Share validated canonical observations within each public-history page and membership read, avoiding repeated canonical-header requests for the same page.
+- Reuse the live indexed-head canonical header during history updates and shared scanning. Keep explicit fresh-header fences at the required consistency boundaries and reject changed or malformed observations.
+- Cover live-history header request budgets, shared scan reuse and canonical mismatch behavior with regression tests.
+- Retain the v1.3.8 Core ABI, circuits, fee-lock model identifiers, authenticated resource pins, receiving-key format and stored session schema. No contract redeployment or database reset is required.
+
 ## 1.3.8
 
 Upgrade the complete eight-module cohort together: root SDK, primitives, protocol, prover, rpc, session, ipp and paymentrouter. Internal requirements and isolated module checks target `v1.3.8`; the private examples use the same cohort.
