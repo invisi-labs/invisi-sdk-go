@@ -117,7 +117,7 @@ func ParsePaymentSession(data []byte, origin string) (*PaymentSession, error) {
 	if e != nil || !text(merchant["name"]) {
 		return nil, invalid()
 	}
-	if d, ok := s["description"]; ok && !text(d) {
+	if d := s["description"]; d != nil && !text(d) {
 		return nil, invalid()
 	}
 	if address, ok := s["returnUrl"]; ok && !validReturnURL(address) {

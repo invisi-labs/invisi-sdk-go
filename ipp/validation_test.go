@@ -54,6 +54,52 @@ func TestStrictMessages(t *testing.T) {
 	}
 }
 
+func TestDescriptionValidation(t *testing.T) {
+	const description = "A report"
+	session := sessionJSON()
+	parsed, err := ParsePaymentSession(session, origin)
+	if err != nil || parsed.Description != nil {
+		t.Fatalf("omitted session description: %v", err)
+	}
+	input, err := json.Marshal(CheckoutInput{IPPVersion: 1, Mode: Payment, Options: parsed.Options, ExpiresAt: parsed.ExpiresAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed, err := ParseCheckoutInput(input); err != nil || parsed.Description != nil {
+		t.Fatalf("omitted checkout description: %v", err)
+	}
+	for _, test := range []struct {
+		name      string
+		value     any
+		sessionOK bool
+		inputOK   bool
+	}{
+		{"null", nil, true, false},
+		{"nonempty string", description, true, true},
+		{"empty string", "", false, false},
+		{"number", 1, false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			value, err := json.Marshal(test.value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			field := `{"description":` + string(value) + ","
+			gotSession, sessionErr := ParsePaymentSession([]byte(field+string(session[1:])), origin)
+			gotInput, inputErr := ParseCheckoutInput([]byte(field + string(input[1:])))
+			if (sessionErr == nil) != test.sessionOK || (inputErr == nil) != test.inputOK {
+				t.Fatalf("unexpected validation: session %v, checkout %v", sessionErr, inputErr)
+			}
+			if test.value == nil && gotSession.Description != nil {
+				t.Fatal("null session description was not normalized")
+			}
+			if test.inputOK && (gotSession.Description == nil || *gotSession.Description != description || gotInput.Description == nil || *gotInput.Description != description) {
+				t.Fatal("description was not preserved")
+			}
+		})
+	}
+}
+
 func TestReturnURLValidation(t *testing.T) {
 	session, err := ParsePaymentSession(sessionJSON(), origin)
 	if err != nil || session.ReturnURL != nil {
