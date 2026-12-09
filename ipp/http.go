@@ -271,6 +271,10 @@ func (c *Client) sessionLinksSafe(s *PaymentSession, creditSharedKey string) boo
 	}
 	return true
 }
+func wasProvisional(s *PaymentSession) bool {
+	return s.EvidenceStatus != nil && *s.EvidenceStatus == "provisional"
+}
+
 func (c *Client) acceptSession(s *PaymentSession) error {
 	key := ""
 	if c.request != nil && c.request.Credit != nil {
@@ -284,10 +288,17 @@ func (c *Client) acceptSession(s *PaymentSession) error {
 		if old.SessionID != s.SessionID || old.Mode != s.Mode || old.CreatedAt != s.CreatedAt || old.ExpiresAt != s.ExpiresAt || !same(old.Merchant, s.Merchant) || !same(old.Description, s.Description) || !same(old.ReturnURL, s.ReturnURL) || !same(old.Options, s.Options) || old.ActiveRequestID != nil && !same(old.ActiveRequestID, s.ActiveRequestID) {
 			return invalid()
 		}
-		if (old.Status == "succeeded" || old.Status == "failed") && (old.Status != s.Status || !same(old.FailureReason, s.FailureReason)) {
+		oldProvisional := wasProvisional(old)
+		if (old.Status == "failed" || old.Status == "succeeded" && !oldProvisional) && (old.Status != s.Status || !same(old.FailureReason, s.FailureReason)) {
 			return invalid()
 		}
-		if old.Receipt != nil && !same(old.Receipt, s.Receipt) {
+		if oldProvisional && s.EvidenceStatus != nil && *s.EvidenceStatus == "reconciling" {
+			return invalid()
+		}
+		if !oldProvisional && old.Status == "succeeded" && wasProvisional(s) {
+			return invalid()
+		}
+		if !oldProvisional && old.Receipt != nil && !same(old.Receipt, s.Receipt) {
 			return invalid()
 		}
 	}
@@ -342,6 +353,10 @@ func (c *Client) acceptRequest(b []byte) (*Request, error) {
 	if c.session.Receipt != nil && AssertReceiptMatchesRequest(c.session.Receipt, r) != nil {
 		return nil, invalid()
 	}
+	if r.Mode == Payment && r.Status != "succeeded" && c.session.Status == "succeeded" &&
+		c.session.EvidenceStatus != nil && !wasProvisional(c.session) {
+		return nil, invalid()
+	}
 	if old := c.request; old != nil {
 		a, z := *r, *old
 		a.Status = ""
@@ -350,7 +365,11 @@ func (c *Client) acceptRequest(b []byte) (*Request, error) {
 		z.FailureReason = nil
 		a.Links = RequestLinks{}
 		z.Links = RequestLinks{}
-		if !same(a, z) || (old.Status == "succeeded" || old.Status == "failed") && (old.Status != r.Status || !same(old.FailureReason, r.FailureReason)) {
+		if !same(a, z) {
+			return nil, invalid()
+		}
+		terminal := old.Status == "failed" || old.Mode != Payment && old.Status == "succeeded"
+		if terminal && (old.Status != r.Status || !same(old.FailureReason, r.FailureReason)) {
 			return nil, invalid()
 		}
 	}
@@ -477,7 +496,7 @@ func (c *Client) WaitForResult(ctx context.Context, o WaitOptions) (*PaymentSess
 		}
 		wait := o.Interval
 		if e == nil {
-			if s.Status == "succeeded" || s.Status == "failed" {
+			if s.Status == "failed" || (s.Status == "succeeded" && s.EvidenceStatus != nil && *s.EvidenceStatus == "confirmed") {
 				return s, nil
 			}
 			c.mu.Lock()

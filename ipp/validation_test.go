@@ -54,6 +54,49 @@ func TestStrictMessages(t *testing.T) {
 	}
 }
 
+func TestProvisionalSessionValidation(t *testing.T) {
+	payment := confirmedPaymentSession(t)
+	payment.EvidenceStatus = new("provisional")
+	got, err := ParsePaymentSession(encoded(t, payment), origin)
+	if err != nil || got.EvidenceStatus == nil || *got.EvidenceStatus != "provisional" {
+		t.Fatalf("expected provisional payment session, got %v, %v", got, err)
+	}
+
+	credit, _ := creditMessages(t)
+	credit.ActiveRequestID = payment.ActiveRequestID
+	credit.Links.Request = payment.Links.Request
+	credit.Status = "succeeded"
+	credit.EvidenceStatus = new("confirmed")
+	credit.Receipt = new(Receipt)
+	if err := json.Unmarshal(encoded(t, initialReceiptMap()), credit.Receipt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParsePaymentSession(encoded(t, credit), origin); err != nil {
+		t.Fatalf("invalid credit fixture: %v", err)
+	}
+
+	for _, test := range []struct {
+		name   string
+		source *PaymentSession
+		change func(*PaymentSession)
+	}{
+		{"credit mode", credit, func(s *PaymentSession) { s.EvidenceStatus = new("provisional") }},
+		{"missing receipt", payment, func(s *PaymentSession) { s.Receipt = nil }},
+		{"invalid receipt", payment, func(s *PaymentSession) { s.Receipt.BlockHash = "invalid" }},
+		{"pending status", payment, func(s *PaymentSession) { s.Status, s.Receipt = "processing", nil }},
+		{"missing evidence", payment, func(s *PaymentSession) { s.EvidenceStatus = nil }},
+		{"unknown evidence", payment, func(s *PaymentSession) { s.EvidenceStatus = new("unknown") }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := clone(test.source)
+			test.change(session)
+			if _, err := ParsePaymentSession(encoded(t, session), origin); err == nil {
+				t.Fatal("accepted invalid session")
+			}
+		})
+	}
+}
+
 func TestDescriptionValidation(t *testing.T) {
 	const description = "A report"
 	session := sessionJSON()

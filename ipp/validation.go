@@ -138,7 +138,10 @@ func ParsePaymentSession(data []byte, origin string) (*PaymentSession, error) {
 		return nil, invalid()
 	}
 	if s["status"] == "succeeded" {
-		if !validReceipt(s["receipt"], s["mode"]) || (s["evidenceStatus"] != "confirmed" && s["evidenceStatus"] != "reconciling" && s["evidenceStatus"] != "disputed") {
+		evidence := s["evidenceStatus"]
+		validEvidence := evidence == "confirmed" || evidence == "reconciling" || evidence == "disputed" ||
+			(evidence == "provisional" && s["mode"] == "payment")
+		if !validReceipt(s["receipt"], s["mode"]) || !validEvidence {
 			return nil, invalid()
 		}
 	} else if s["receipt"] != nil || s["evidenceStatus"] != nil {
