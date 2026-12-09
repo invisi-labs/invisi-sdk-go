@@ -413,80 +413,88 @@ func (h *PublicHistory) page(ctx context.Context, q BlockRange, offline bool) (P
 		p.Headers = append(p.Headers, b)
 		p.Block = b
 	}
-	query := protocolrpc.ProtocolUpdateRange{FromBlock: q.FromBlock, ToBlock: q.ToBlock}
-	ns, cs, e := h.options.ProtocolRPC.GetHistoryUpdates(ctx, h.options.Protocol.Context(), query)
+	var memberships []protocolrpc.Membership
+	e = h.options.ProtocolRPC.VerifyHistoryBatch(ctx, h.options.Protocol.Context(), p.Headers, func(rpc *protocolrpc.ProtocolRpcClient) error {
+		query := protocolrpc.ProtocolUpdateRange{FromBlock: q.FromBlock, ToBlock: q.ToBlock}
+		ns, cs, e := rpc.GetHistoryUpdates(ctx, h.options.Protocol.Context(), query)
+		if e != nil {
+			return e
+		}
+		if ns.Block != p.Block || cs.Block != p.Block {
+			return errors.New("public discovery anchor mismatch")
+		}
+		hashes := map[common.Hash]bool{}
+		for _, n := range ns.Notes {
+			hashes[n.TransactionHash] = true
+		}
+		for _, c := range cs.Transitions {
+			hashes[c.TransactionHash] = true
+		}
+		decoder, e := receipts.NewDecoder(protocol.TransactionContext{ChainID: new(big.Int).SetUint64(h.options.Protocol.Context().ChainID), ProtocolAddress: h.options.Protocol.Context().ProtocolAddress})
+		if e != nil {
+			return e
+		}
+		pageBytes := 0
+		var positions []protocolrpc.MembershipInput
+		for hash := range hashes {
+			r, e := h.options.Provider.TransactionReceipt(ctx, hash)
+			if e != nil {
+				return e
+			}
+			if r == nil || r.Status != types.ReceiptStatusSuccessful || r.TxHash != hash || r.BlockNumber == nil || !r.BlockNumber.IsUint64() || r.BlockNumber.Uint64() < q.FromBlock || r.BlockNumber.Uint64() > q.ToBlock {
+				return errors.New("invalid public receipt")
+			}
+			b := p.Headers[r.BlockNumber.Uint64()-q.FromBlock]
+			if r.BlockHash != b.Hash {
+				return errors.New("public receipt not canonical")
+			}
+			head := originalHeaders[r.BlockNumber.Uint64()-q.FromBlock]
+			logs := []types.Log{}
+			for _, l := range r.Logs {
+				if l == nil {
+					return errors.New("nil public log")
+				}
+				if l.Address != h.options.Protocol.Context().ProtocolAddress {
+					continue
+				}
+				if l.Removed || l.TxHash != hash || l.BlockHash != b.Hash || l.BlockNumber != b.Number {
+					return errors.New("invalid public log binding")
+				}
+				logs = append(logs, *l)
+			}
+			batch, e := decoder.Decode(receipts.Block{Number: b.Number, Hash: b.Hash, ParentHash: b.ParentHash, Timestamp: b.Timestamp}, logs)
+			if e != nil {
+				return e
+			}
+			for _, o := range batch.Outputs {
+				positions = append(positions, protocolrpc.MembershipInput{TreeID: o.TreeID, LeafIndex: o.LeafIndex, Commitment: o.Commitment})
+			}
+			for _, o := range batch.CreditStates {
+				positions = append(positions, protocolrpc.MembershipInput{TreeID: o.TreeID, LeafIndex: o.LeafIndex, Commitment: o.Commitment})
+			}
+			tx := PublicTransaction{PositionValidated: true, Receipt: r, Header: head, Batch: batch}
+			encoded, err := json.Marshal(tx)
+			if err != nil {
+				return err
+			}
+			pageBytes += len(encoded)
+			if pageBytes > h.options.Store.Retention().Defaults().MaxPageBytes {
+				return errors.New("public page exceeds byte limit; use a smaller range")
+			}
+			p.Transactions = append(p.Transactions, PublicTransaction{PositionValidated: true, Receipt: r, Header: head, Batch: batch})
+		}
+		for start := 0; start < len(positions); start += protocolrpc.MaxMembershipBatch {
+			end := min(start+protocolrpc.MaxMembershipBatch, len(positions))
+			batch, err := rpc.GetMemberships(ctx, h.options.Protocol.Context(), positions[start:end], p.Block)
+			if err != nil {
+				return err
+			}
+			memberships = append(memberships, batch...)
+		}
+		return nil
+	})
 	if e != nil {
 		return p, e
-	}
-	if ns.Block != p.Block || cs.Block != p.Block {
-		return p, errors.New("public discovery anchor mismatch")
-	}
-	hashes := map[common.Hash]bool{}
-	for _, n := range ns.Notes {
-		hashes[n.TransactionHash] = true
-	}
-	for _, c := range cs.Transitions {
-		hashes[c.TransactionHash] = true
-	}
-	decoder, e := receipts.NewDecoder(protocol.TransactionContext{ChainID: new(big.Int).SetUint64(h.options.Protocol.Context().ChainID), ProtocolAddress: h.options.Protocol.Context().ProtocolAddress})
-	if e != nil {
-		return p, e
-	}
-	pageBytes := 0
-	for hash := range hashes {
-		r, e := h.options.Provider.TransactionReceipt(ctx, hash)
-		if e != nil {
-			return p, e
-		}
-		if r == nil || r.Status != types.ReceiptStatusSuccessful || r.TxHash != hash || r.BlockNumber == nil || !r.BlockNumber.IsUint64() || r.BlockNumber.Uint64() < q.FromBlock || r.BlockNumber.Uint64() > q.ToBlock {
-			return p, errors.New("invalid public receipt")
-		}
-		b := p.Headers[r.BlockNumber.Uint64()-q.FromBlock]
-		if r.BlockHash != b.Hash {
-			return p, errors.New("public receipt not canonical")
-		}
-		head := originalHeaders[r.BlockNumber.Uint64()-q.FromBlock]
-		logs := []types.Log{}
-		for _, l := range r.Logs {
-			if l == nil {
-				return p, errors.New("nil public log")
-			}
-			if l.Address != h.options.Protocol.Context().ProtocolAddress {
-				continue
-			}
-			if l.Removed || l.TxHash != hash || l.BlockHash != b.Hash || l.BlockNumber != b.Number {
-				return p, errors.New("invalid public log binding")
-			}
-			logs = append(logs, *l)
-		}
-		batch, e := decoder.Decode(receipts.Block{Number: b.Number, Hash: b.Hash, ParentHash: b.ParentHash, Timestamp: b.Timestamp}, logs)
-		if e != nil {
-			return p, e
-		}
-		for _, o := range batch.Outputs {
-			m, err := h.options.ProtocolRPC.GetMembership(ctx, h.options.Protocol.Context(), protocolrpc.MembershipInput{TreeID: o.TreeID, LeafIndex: o.LeafIndex, Commitment: o.Commitment}, p.Block)
-			if err != nil {
-				return p, err
-			}
-			h.preparationCapture.record(m)
-		}
-		for _, o := range batch.CreditStates {
-			m, err := h.options.ProtocolRPC.GetMembership(ctx, h.options.Protocol.Context(), protocolrpc.MembershipInput{TreeID: o.TreeID, LeafIndex: o.LeafIndex, Commitment: o.Commitment}, p.Block)
-			if err != nil {
-				return p, err
-			}
-			h.preparationCapture.record(m)
-		}
-		tx := PublicTransaction{PositionValidated: true, Receipt: r, Header: head, Batch: batch}
-		encoded, err := json.Marshal(tx)
-		if err != nil {
-			return p, err
-		}
-		pageBytes += len(encoded)
-		if pageBytes > h.options.Store.Retention().Defaults().MaxPageBytes {
-			return p, errors.New("public page exceeds byte limit; use a smaller range")
-		}
-		p.Transactions = append(p.Transactions, PublicTransaction{PositionValidated: true, Receipt: r, Header: head, Batch: batch})
 	}
 	sort.Slice(p.Transactions, func(i, j int) bool {
 		a, b := p.Transactions[i].Receipt, p.Transactions[j].Receipt
@@ -498,6 +506,11 @@ func (h *PublicHistory) page(ctx context.Context, q BlockRange, offline bool) (P
 	if e = h.checkCanonical(ctx, PublicHistoryState{Generation: v.Generation, Coverage: []CoverageRange{{p.Range.FromBlock, p.Block}}}); e != nil {
 		return p, e
 	}
-	e = PutPublicPage(ctx, h.options.Store, h.key, p, v.Generation)
-	return p, e
+	if e = PutPublicPage(ctx, h.options.Store, h.key, p, v.Generation); e != nil {
+		return p, e
+	}
+	for _, membership := range memberships {
+		h.preparationCapture.record(membership)
+	}
+	return p, nil
 }

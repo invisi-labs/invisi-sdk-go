@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -185,6 +186,67 @@ func TestMembershipBatchRejectsConflictingRootsAndOversizedOrCanceledWork(t *tes
 	cancel()
 	if _, err := f.client.GetMemberships(ctx, f.scope, f.inputs, f.block); err == nil {
 		t.Fatal("canceled batch accepted")
+	}
+}
+
+type historyMembershipProvider struct {
+	ChainProvider
+	chainReads, rootReads int
+	changed               bool
+}
+
+func (p *historyMembershipProvider) ChainID(ctx context.Context) (*big.Int, error) {
+	p.chainReads++
+	if p.changed {
+		return big.NewInt(1), nil
+	}
+	return p.ChainProvider.ChainID(ctx)
+}
+
+func (p *historyMembershipProvider) CallContract(ctx context.Context, msg ethereum.CallMsg, block *big.Int) ([]byte, error) {
+	p.rootReads++
+	return p.ChainProvider.CallContract(ctx, msg, block)
+}
+
+func TestHistoryBatchSharesReadsAndFencesBeforePublishing(t *testing.T) {
+	for _, mode := range []string{"stable", "path", "reorg", "root reorg", "chain changed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newMembershipBatchFixture(t)
+			f.oldRoot.Store(true)
+			f.corrupt.Store(mode == "path")
+			f.reorgAfterProof.Store(mode == "reorg")
+			f.rootReorgAfterProof.Store(mode == "root reorg")
+			provider := &historyMembershipProvider{ChainProvider: f.client.provider}
+			client := f.client.WithProvider(provider)
+			ctx := context.Background()
+			err := client.VerifyHistoryBatch(ctx, f.scope, []CanonicalBlock{f.block}, func(batch *ProtocolRpcClient) error {
+				for _, input := range f.inputs {
+					got, err := batch.GetMembership(ctx, f.scope, input, f.block)
+					if err != nil {
+						return err
+					}
+					if got.Leaf != input.Commitment {
+						t.Fatal("membership changed")
+					}
+				}
+				provider.changed = mode == "chain changed"
+				return nil
+			})
+			if (err == nil) != (mode == "stable") {
+				t.Fatalf("unexpected fence result: %v", err)
+			}
+			if provider.rootReads != 1 || f.status.Load() != 1 || f.roots.Load() != 1 || f.proofs.Load() != 2 {
+				t.Fatalf("unshared reads or skipped output: known root=%d status=%d roots=%d proofs=%d", provider.rootReads, f.status.Load(), f.roots.Load(), f.proofs.Load())
+			}
+			if mode == "stable" {
+				if provider.chainReads != 2 || f.chainReads.Load() != 3 {
+					t.Fatalf("unexpected chain fences: identity=%d headers=%d", provider.chainReads, f.chainReads.Load())
+				}
+				if _, err := client.GetMembership(ctx, f.scope, f.inputs[0], f.block); err != nil || provider.rootReads != 2 || f.status.Load() != 2 {
+					t.Fatalf("observations escaped the batch: %v", err)
+				}
+			}
+		})
 	}
 }
 

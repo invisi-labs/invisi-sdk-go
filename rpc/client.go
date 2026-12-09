@@ -43,6 +43,7 @@ type ProtocolRpcClient struct {
 	deployment         *ProtocolDeployment
 	provider           ChainProvider
 	pinned             bool
+	historyBatch       *historyBatch
 }
 
 func NewProtocolRpcClient(endpoint string, options ...ClientOptions) (*ProtocolRpcClient, error) {

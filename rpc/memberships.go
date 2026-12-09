@@ -69,16 +69,10 @@ func (c *ProtocolRpcClient) GetMemberships(ctx context.Context, scope Deployment
 		return nil, err
 	}
 	for _, g := range groups {
-		var roots []rootAnchor
-		if err = c.call(ctx, scope.ChainID, "invisi_getRoots", []any{g.tree}, &roots); err != nil {
+		roots, err := c.membershipRoots(ctx, scope, g.tree)
+		if err != nil {
 			return nil, err
 		}
-		sort.Slice(roots, func(i, j int) bool {
-			if roots[i].Block.Number == roots[j].Block.Number {
-				return roots[i].LeafCount > roots[j].LeafCount
-			}
-			return roots[i].Block.Number > roots[j].Block.Number
-		})
 		found := false
 		for _, root := range roots {
 			if root.TreeID != g.tree || root.LeafCount > 1<<primitives.TreeDepth {
@@ -167,6 +161,28 @@ func (c *ProtocolRpcClient) GetMemberships(ctx context.Context, scope Deployment
 		return nil, err
 	}
 	return results, nil
+}
+
+func (c *ProtocolRpcClient) membershipRoots(ctx context.Context, scope DeploymentContext, tree uint64) ([]rootAnchor, error) {
+	if batch := c.historyBatch; batch != nil {
+		if roots, ok := batch.indexedRoots[tree]; ok {
+			return roots, nil
+		}
+	}
+	var roots []rootAnchor
+	if err := c.call(ctx, scope.ChainID, "invisi_getRoots", []any{tree}, &roots); err != nil {
+		return nil, err
+	}
+	sort.Slice(roots, func(i, j int) bool {
+		if roots[i].Block.Number == roots[j].Block.Number {
+			return roots[i].LeafCount > roots[j].LeafCount
+		}
+		return roots[i].Block.Number > roots[j].Block.Number
+	})
+	if batch := c.historyBatch; batch != nil {
+		batch.indexedRoots[tree] = roots
+	}
+	return roots, nil
 }
 
 func (c *ProtocolRpcClient) membershipPath(ctx context.Context, scope DeploymentContext, input MembershipInput, selected rootAnchor, block CanonicalBlock) (Membership, error) {

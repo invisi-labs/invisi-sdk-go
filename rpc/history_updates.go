@@ -3,6 +3,9 @@ package rpc
 import (
 	"context"
 	"errors"
+	"slices"
+
+	"github.com/ethereum/go-ethereum/common"
 )
 
 // GetHistoryUpdates reads both discovery streams with one independently checked
@@ -26,4 +29,79 @@ func (c *ProtocolRpcClient) GetHistoryUpdates(ctx context.Context, scope Deploym
 		return ProtocolNoteUpdates{}, ProtocolCreditUpdates{}, errors.New("history discovery anchors differ")
 	}
 	return notes, credits, nil
+}
+
+type historyRoot struct {
+	tree  uint64
+	root  common.Hash
+	block CanonicalBlock
+}
+
+type historyBatch struct {
+	headers      map[uint64]CanonicalBlock
+	indexedRoots map[uint64][]rootAnchor
+	blocks       map[uint64]CanonicalBlock
+	roots        map[historyRoot]bool
+	status       *ProtocolDataStatus
+}
+
+func (c *ProtocolRpcClient) checkChain(ctx context.Context, scope DeploymentContext) error {
+	if c.provider == nil {
+		return errors.New("Chain RPC provider required")
+	}
+	chain, err := c.provider.ChainID(ctx)
+	if err != nil {
+		return err
+	}
+	if chain == nil || !chain.IsUint64() || chain.Uint64() != scope.ChainID {
+		return errors.New("provider chain mismatch")
+	}
+	return nil
+}
+
+// VerifyHistoryBatch shares observations across sequential history reads and fences them
+// against the live provider before returning. The callback must not persist its results.
+func (c *ProtocolRpcClient) VerifyHistoryBatch(ctx context.Context, scope DeploymentContext, headers []CanonicalBlock, read func(*ProtocolRpcClient) error) error {
+	if len(headers) > 256 {
+		return errors.New("history batch exceeds 256 blocks")
+	}
+	if _, err := c.context(scope); err != nil {
+		return err
+	}
+	client := c.WithProvider(c.provider)
+	batch := &historyBatch{
+		headers:      make(map[uint64]CanonicalBlock, len(headers)),
+		blocks:       make(map[uint64]CanonicalBlock),
+		roots:        make(map[historyRoot]bool),
+		indexedRoots: make(map[uint64][]rootAnchor),
+	}
+	for _, header := range headers {
+		if existing, ok := batch.headers[header.Number]; ok && existing != header {
+			return errors.New("conflicting history headers")
+		}
+		batch.headers[header.Number] = header
+	}
+	client.historyBatch = batch
+	defer func() { client.historyBatch = nil }()
+	if err := read(client); err != nil {
+		return err
+	}
+	if err := c.checkChain(ctx, scope); err != nil {
+		return err
+	}
+	numbers := make([]uint64, 0, len(batch.blocks))
+	for number := range batch.blocks {
+		numbers = append(numbers, number)
+	}
+	slices.Sort(numbers)
+	for _, number := range numbers {
+		block, err := c.liveBlock(ctx, number)
+		if err != nil {
+			return err
+		}
+		if block != batch.blocks[number] {
+			return errors.New("canonical history changed during synchronization")
+		}
+	}
+	return ctx.Err()
 }

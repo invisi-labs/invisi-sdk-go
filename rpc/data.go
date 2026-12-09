@@ -14,6 +14,24 @@ import (
 const MaxUpdateBlocks uint64 = 10000
 
 func (c *ProtocolRpcClient) block(ctx context.Context, number uint64) (CanonicalBlock, error) {
+	if batch := c.historyBatch; batch != nil {
+		if b, ok := batch.blocks[number]; ok {
+			return b, nil
+		}
+		if b, ok := batch.headers[number]; ok {
+			batch.blocks[number] = b
+			return b, nil
+		}
+		b, err := c.liveBlock(ctx, number)
+		if err == nil {
+			batch.blocks[number] = b
+		}
+		return b, err
+	}
+	return c.liveBlock(ctx, number)
+}
+
+func (c *ProtocolRpcClient) liveBlock(ctx context.Context, number uint64) (CanonicalBlock, error) {
 	if c.provider == nil {
 		return CanonicalBlock{}, errors.New("Chain RPC provider required")
 	}
@@ -49,21 +67,17 @@ func (c *ProtocolRpcClient) GetIndexedHead(ctx context.Context, scope Deployment
 	return status.IndexedHead, err
 }
 func (c *ProtocolRpcClient) readStatus(ctx context.Context, context DeploymentContext, checkCanonical bool) (ProtocolDataStatus, error) {
-	if c.provider == nil {
-		return ProtocolDataStatus{}, errors.New("Chain RPC provider required")
-	}
-	chain, e := c.provider.ChainID(ctx)
-	if e != nil {
-		return ProtocolDataStatus{}, e
-	}
-	if !chain.IsUint64() || chain.Uint64() != context.ChainID {
-		return ProtocolDataStatus{}, errors.New("provider chain mismatch")
-	}
-
 	d, e := c.context(context)
 	if e != nil {
 		return ProtocolDataStatus{}, e
 	}
+	if checkCanonical && c.historyBatch != nil && c.historyBatch.status != nil {
+		return *c.historyBatch.status, nil
+	}
+	if err := c.checkChain(ctx, context); err != nil {
+		return ProtocolDataStatus{}, err
+	}
+
 	var response struct {
 		APIVersion, ProtocolVersion string
 		Deployment                  ProtocolDeployment
@@ -98,9 +112,28 @@ func (c *ProtocolRpcClient) readStatus(ctx context.Context, context DeploymentCo
 			return ProtocolDataStatus{}, e
 		}
 	}
-	return ProtocolDataStatus{IndexedHead: response.IndexedHead, Finality: finality}, nil
+	status := ProtocolDataStatus{IndexedHead: response.IndexedHead, Finality: finality}
+	if checkCanonical && c.historyBatch != nil {
+		c.historyBatch.status = &status
+	}
+	return status, nil
 }
-func (c *ProtocolRpcClient) knownRoot(ctx context.Context, context DeploymentContext, tree uint64, root common.Hash, block CanonicalBlock) (bool, error) {
+func (c *ProtocolRpcClient) knownRoot(ctx context.Context, scope DeploymentContext, tree uint64, root common.Hash, block CanonicalBlock) (bool, error) {
+	if batch := c.historyBatch; batch != nil {
+		key := historyRoot{tree, root, block}
+		if known, ok := batch.roots[key]; ok {
+			return known, nil
+		}
+		known, err := c.liveKnownRoot(ctx, scope, tree, root, block)
+		if err == nil {
+			batch.roots[key] = known
+		}
+		return known, err
+	}
+	return c.liveKnownRoot(ctx, scope, tree, root, block)
+}
+
+func (c *ProtocolRpcClient) liveKnownRoot(ctx context.Context, context DeploymentContext, tree uint64, root common.Hash, block CanonicalBlock) (bool, error) {
 	data := append([]byte{}, crypto.Keccak256([]byte("rootHistory(uint256,bytes32)"))[:4]...)
 	data = append(data, common.LeftPadBytes(new(big.Int).SetUint64(tree).Bytes(), 32)...)
 	data = append(data, root[:]...)
