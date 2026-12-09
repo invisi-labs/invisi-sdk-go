@@ -59,14 +59,27 @@ func (c *ProtocolRpcClient) checkChain(ctx context.Context, scope DeploymentCont
 	return nil
 }
 
+type HistoryBlockMismatch struct {
+	Expected CanonicalBlock
+}
+
+func (e *HistoryBlockMismatch) Error() string {
+	return "canonical history changed during synchronization"
+}
+
 // VerifyHistoryBatch shares observations across sequential history reads and fences them
-// against the live provider before returning. The callback must not persist its results.
+// against the live provider before returning, reading the page end last. The callback must not persist its results.
 func (c *ProtocolRpcClient) VerifyHistoryBatch(ctx context.Context, scope DeploymentContext, headers []CanonicalBlock, read func(*ProtocolRpcClient) error) error {
 	if len(headers) > 256 {
 		return errors.New("history batch exceeds 256 blocks")
 	}
 	if _, err := c.context(scope); err != nil {
 		return err
+	}
+	var end *CanonicalBlock
+	if len(headers) > 0 {
+		block := headers[len(headers)-1]
+		end = &block
 	}
 	client := c.WithProvider(c.provider)
 	batch := &historyBatch{
@@ -91,17 +104,31 @@ func (c *ProtocolRpcClient) VerifyHistoryBatch(ctx context.Context, scope Deploy
 	}
 	numbers := make([]uint64, 0, len(batch.blocks))
 	for number := range batch.blocks {
-		numbers = append(numbers, number)
+		if end == nil || number != end.Number {
+			numbers = append(numbers, number)
+		}
 	}
 	slices.Sort(numbers)
 	for _, number := range numbers {
-		block, err := c.liveBlock(ctx, number)
-		if err != nil {
+		if err := c.fenceHistoryBlock(ctx, batch.blocks[number]); err != nil {
 			return err
 		}
-		if block != batch.blocks[number] {
-			return errors.New("canonical history changed during synchronization")
+	}
+	if end != nil {
+		if err := c.fenceHistoryBlock(ctx, *end); err != nil {
+			return err
 		}
 	}
 	return ctx.Err()
+}
+
+func (c *ProtocolRpcClient) fenceHistoryBlock(ctx context.Context, expected CanonicalBlock) error {
+	block, err := c.liveBlock(ctx, expected.Number)
+	if err != nil {
+		return err
+	}
+	if block != expected {
+		return &HistoryBlockMismatch{Expected: expected}
+	}
+	return nil
 }

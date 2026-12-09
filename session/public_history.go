@@ -323,23 +323,27 @@ func (h *PublicHistory) checkCanonical(ctx context.Context, v PublicHistoryState
 			if headers[i].Hash() == r.Block.Hash {
 				continue
 			}
-			err = updatePublicHistory(ctx, h.options.Store, h.key, func(s *PublicHistoryState) error {
-				if s.Generation != v.Generation {
-					return errors.New("public history generation changed")
-				}
-				s.Generation++
-				s.Coverage = nil
-				s.Pages = nil
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-			return ErrPublicHistoryReorg
+			return h.rewindCanonicalHistory(ctx, v.Generation)
 		}
 	}
 	return nil
 }
+func (h *PublicHistory) rewindCanonicalHistory(ctx context.Context, generation uint64) error {
+	err := updatePublicHistory(ctx, h.options.Store, h.key, func(s *PublicHistoryState) error {
+		if s.Generation != generation {
+			return errors.New("public history generation changed")
+		}
+		s.Generation++
+		s.Coverage = nil
+		s.Pages = nil
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return ErrPublicHistoryReorg
+}
+
 func (h *PublicHistory) Page(ctx context.Context, q BlockRange, offline bool) (PublicPage, error) {
 	// Downloads continue for other waiters after an individual subscriber cancels.
 	done := make(chan struct{})
@@ -491,19 +495,20 @@ func (h *PublicHistory) page(ctx context.Context, q BlockRange, offline bool) (P
 			}
 			memberships = append(memberships, batch...)
 		}
+		sort.Slice(p.Transactions, func(i, j int) bool {
+			a, b := p.Transactions[i].Receipt, p.Transactions[j].Receipt
+			if a.BlockNumber.Cmp(b.BlockNumber) != 0 {
+				return a.BlockNumber.Cmp(b.BlockNumber) < 0
+			}
+			return a.TransactionIndex < b.TransactionIndex
+		})
 		return nil
 	})
 	if e != nil {
-		return p, e
-	}
-	sort.Slice(p.Transactions, func(i, j int) bool {
-		a, b := p.Transactions[i].Receipt, p.Transactions[j].Receipt
-		if a.BlockNumber.Cmp(b.BlockNumber) != 0 {
-			return a.BlockNumber.Cmp(b.BlockNumber) < 0
+		var mismatch *protocolrpc.HistoryBlockMismatch
+		if errors.As(e, &mismatch) && mismatch.Expected == p.Block {
+			return p, h.rewindCanonicalHistory(ctx, v.Generation)
 		}
-		return a.TransactionIndex < b.TransactionIndex
-	})
-	if e = h.checkCanonical(ctx, PublicHistoryState{Generation: v.Generation, Coverage: []CoverageRange{{p.Range.FromBlock, p.Block}}}); e != nil {
 		return p, e
 	}
 	if e = PutPublicPage(ctx, h.options.Store, h.key, p, v.Generation); e != nil {

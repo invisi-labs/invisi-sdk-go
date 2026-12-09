@@ -87,13 +87,16 @@ func (s *WalletSession) historyTarget(ctx context.Context, o ScanOptions) (proto
 		if e != nil {
 			return target, nil, e
 		}
-		if h == nil || h.Number == nil {
+		if h == nil || h.Number == nil || !h.Number.IsUint64() || h.Number.Uint64() != *o.ToBlock {
 			return target, nil, errors.New("invalid indexed target")
 		}
 		target = protocolrpc.CanonicalBlock{Number: h.Number.Uint64(), Hash: h.Hash(), ParentHash: h.ParentHash, Timestamp: h.Time}
 	}
-	if e = s.canonical(ctx, target); e != nil {
-		return target, nil, e
+	_, trusted := s.options.Provider.(*protocolrpc.TrustedProvider)
+	if o.ToBlock == nil || !trusted {
+		if e = s.canonical(ctx, target); e != nil {
+			return target, nil, e
+		}
 	}
 	h, e := s.options.Provider.HeaderByNumber(ctx, nil)
 	if e != nil {

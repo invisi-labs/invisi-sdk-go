@@ -52,20 +52,25 @@ func TestPublicHistoryBatchHeadersKeepValidationAndFreshFence(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s, _ := sharedEmptyFixture(t)
 			p := &batchedHistoryChain{historyChain: s.options.Provider.(historyChain), mode: mode}
-			h := s.publicHistory
-			h.options.Provider = p
+			h, err := NewPublicHistory(PublicHistoryOptions{Protocol: s.protocol, Provider: p, ProtocolRPC: s.rpc})
+			if err != nil {
+				t.Fatal(err)
+			}
 			page, err := h.Page(context.Background(), BlockRange{1, 10}, false)
 			if p.batches != 1 {
 				t.Fatalf("batch header capability unused: %d", p.batches)
 			}
 			if mode == "ok" {
-				if err != nil || len(page.Headers) != 10 || p.fences == 0 {
-					t.Fatalf("missing page or fresh canonical fence: %v", err)
+				if err != nil || len(page.Headers) != 10 || p.fences != 1 {
+					t.Fatalf("expected one live page-end fence, got %d: %v", p.fences, err)
 				}
 				return
 			}
 			if err == nil {
 				t.Fatal("invalid batch committed")
+			}
+			if mode == "reorg" && !errors.Is(err, ErrPublicHistoryReorg) {
+				t.Fatalf("reorg must invalidate the public generation: %v", err)
 			}
 			state, _ := h.Snapshot(context.Background())
 			if len(state.Pages) != 0 {

@@ -3,9 +3,11 @@ package rpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -114,5 +116,60 @@ func TestHistoryUpdatesRejectIndividuallyCanonicalMixedForks(t *testing.T) {
 	c = c.WithProvider(p)
 	if _, _, err := c.GetHistoryUpdates(context.Background(), DeploymentContext{31337, d.Protocol.Address}, ProtocolUpdateRange{1, 9}); err == nil {
 		t.Fatal("returned combined discovery streams from different canonical forks")
+	}
+}
+
+type historyFenceProvider struct {
+	testProvider
+	headers map[uint64]*types.Header
+	reads   []uint64
+}
+
+func (p *historyFenceProvider) HeaderByNumber(_ context.Context, n *big.Int) (*types.Header, error) {
+	p.reads = append(p.reads, n.Uint64())
+	return p.headers[n.Uint64()], nil
+}
+
+func TestHistoryBatchFencesThePageEndLastAndOnlyOnce(t *testing.T) {
+	for _, reorg := range []bool{false, true} {
+		tip := &types.Header{Number: big.NewInt(9), Time: 9}
+		indexed := &types.Header{Number: big.NewInt(10), Time: 10}
+		expected := CanonicalBlock{Number: 9, Hash: tip.Hash(), Timestamp: tip.Time}
+		p := &historyFenceProvider{headers: map[uint64]*types.Header{9: tip, 10: indexed}}
+		deployment := ProtocolDeployment{ChainID: "31337", Protocol: ContractDeployment{
+			Address: common.HexToAddress("1"), RuntimeCodeHash: common.HexToHash("2"), FromBlock: 1,
+		}}
+		c, err := NewProtocolRpcClient("http://127.0.0.1:1/v1", ClientOptions{Deployment: &deployment})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		headers := []CanonicalBlock{expected}
+		err = c.WithProvider(p).VerifyHistoryBatch(ctx, DeploymentContext{31337, deployment.Protocol.Address}, headers, func(batch *ProtocolRpcClient) error {
+			if _, err := batch.block(ctx, 9); err != nil {
+				return err
+			}
+			if _, err := batch.block(ctx, 10); err != nil {
+				return err
+			}
+			if reorg {
+				changed := types.CopyHeader(tip)
+				changed.Extra = []byte{1}
+				p.headers[9] = changed
+				headers[0].Hash = changed.Hash()
+			}
+			return nil
+		})
+		if !slices.Equal(p.reads, []uint64{10, 10, 9}) {
+			t.Fatal(p.reads)
+		}
+		if reorg {
+			var mismatch *HistoryBlockMismatch
+			if !errors.As(err, &mismatch) || mismatch.Expected != expected {
+				t.Fatal(err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync/atomic"
 	"testing"
 )
@@ -84,6 +85,74 @@ func sharedEmptyFixture(t testing.TB) (*WalletSession, *atomic.Int32) {
 	s.options.Store = NewMemoryWalletStore()
 	return s, &calls
 }
+func TestTrustedHistoryTargetAuthenticatesTheRequestedHeightOnce(t *testing.T) {
+	for _, wrongNumber := range []bool{false, true} {
+		s, _, _ := testSession(t)
+		deployment := s.protocol.Deployment()
+		header := func(n int64) *types.Header {
+			return &types.Header{Number: big.NewInt(n), Difficulty: big.NewInt(0), Time: uint64(n)}
+		}
+		observed := []string{}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var q struct {
+				ID     uint64
+				Method string
+				Params []struct{ Block string }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+				t.Error(err)
+				return
+			}
+			claims := map[string]any{"apiVersion": "v1", "protocolVersion": "1", "deployment": deployment}
+			switch q.Method {
+			case "invisi_getStatus":
+				h := header(10)
+				claims["indexedHead"] = protocolrpc.CanonicalBlock{Number: 10, Hash: h.Hash(), Timestamp: h.Time}
+			case "invisi_readChainState":
+				tag := q.Params[0].Block
+				observed = append(observed, tag)
+				n := int64(10)
+				if tag == "0x9" && !wrongNumber {
+					n = 9
+				}
+				h := header(n)
+				claims["header"], claims["headerHash"] = h, h.Hash()
+			default:
+				t.Errorf("unexpected method %s", q.Method)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": q.ID, "result": claims})
+		}))
+		client, e := protocolrpc.NewProtocolRpcClient(server.URL+"/v1", protocolrpc.ClientOptions{Deployment: &deployment})
+		if e != nil {
+			t.Fatal(e)
+		}
+		provider, e := protocolrpc.NewTrustedProvider(client, s.protocol.Context())
+		if e != nil {
+			t.Fatal(e)
+		}
+		s.options.Provider, s.rpc = provider, client.WithProvider(provider)
+		s.publicHistory, e = NewPublicHistory(PublicHistoryOptions{Protocol: s.protocol, Provider: provider, ProtocolRPC: s.rpc})
+		if e != nil {
+			t.Fatal(e)
+		}
+		to := uint64(9)
+		target, _, e := s.historyTarget(context.Background(), ScanOptions{ToBlock: &to})
+		server.Close()
+		if wrongNumber {
+			if e == nil {
+				t.Fatal("accepted wrong target height")
+			}
+			continue
+		}
+		if e != nil || target.Number != 9 {
+			t.Fatal(target, e)
+		}
+		if !reflect.DeepEqual(observed, []string{"latest", "0xa", "0x9", "latest"}) {
+			t.Fatal(observed)
+		}
+	}
+}
+
 func TestSharedNormalRefreshPersistsEmptyCoverageAndOfflineSecondAccount(t *testing.T) {
 	ctx := context.Background()
 	a, calls := sharedEmptyFixture(t)
