@@ -66,13 +66,13 @@ func TestProvisionalSessionValidation(t *testing.T) {
 	credit.ActiveRequestID = payment.ActiveRequestID
 	credit.Links.Request = payment.Links.Request
 	credit.Status = "succeeded"
-	credit.EvidenceStatus = new("confirmed")
+	credit.EvidenceStatus = new("provisional")
 	credit.Receipt = new(Receipt)
 	if err := json.Unmarshal(encoded(t, initialReceiptMap()), credit.Receipt); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ParsePaymentSession(encoded(t, credit), origin); err != nil {
-		t.Fatalf("invalid credit fixture: %v", err)
+	if got, err := ParsePaymentSession(encoded(t, credit), origin); err != nil || got.EvidenceStatus == nil || *got.EvidenceStatus != "provisional" {
+		t.Fatalf("expected provisional credit session, got %v, %v", got, err)
 	}
 
 	for _, test := range []struct {
@@ -80,7 +80,6 @@ func TestProvisionalSessionValidation(t *testing.T) {
 		source *PaymentSession
 		change func(*PaymentSession)
 	}{
-		{"credit mode", credit, func(s *PaymentSession) { s.EvidenceStatus = new("provisional") }},
 		{"missing receipt", payment, func(s *PaymentSession) { s.Receipt = nil }},
 		{"invalid receipt", payment, func(s *PaymentSession) { s.Receipt.BlockHash = "invalid" }},
 		{"pending status", payment, func(s *PaymentSession) { s.Status, s.Receipt = "processing", nil }},

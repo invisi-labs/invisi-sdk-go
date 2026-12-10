@@ -139,8 +139,7 @@ func ParsePaymentSession(data []byte, origin string) (*PaymentSession, error) {
 	}
 	if s["status"] == "succeeded" {
 		evidence := s["evidenceStatus"]
-		validEvidence := evidence == "confirmed" || evidence == "reconciling" || evidence == "disputed" ||
-			(evidence == "provisional" && s["mode"] == "payment")
+		validEvidence := evidence == "confirmed" || evidence == "provisional" || evidence == "reconciling" || evidence == "disputed"
 		if !validReceipt(s["receipt"], s["mode"]) || !validEvidence {
 			return nil, invalid()
 		}
