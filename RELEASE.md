@@ -10,6 +10,12 @@ Release jobs require `!cancelled()` as well as successful verification. Cancelli
 
 The current release cohort is **v1.3.11**: root SDK plus primitives, protocol, prover, rpc, session, ipp, and paymentrouter. Every internal module requirement uses the same version; optional modules publish only after their SDK and protocol dependencies.
 
+Before recording ZIP checksums, run `python3 scripts/module-zip-hash.py MODULE VERSION ZIP`
+for each canonical archive. The helper validates every ZIP entry against the explicit
+module and version before computing Go's `h1` digest; never reuse a version-specific
+compiled zipper without this check. After publication, checksum corrections must use
+the immutable tagged archive, whose bytes can differ from the updated checkout.
+
 ## v1.3.11 publication
 
 Run `python3 scripts/test-modules.py`, `python3 scripts/check-packages.py`, and
