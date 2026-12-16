@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.11
+
+Upgrade the complete eight-module cohort together: root SDK, primitives, protocol, prover, rpc, session, ipp and paymentrouter. Internal requirements and isolated module checks target `v1.3.11`; the private examples use the same cohort.
+
+### IPP response and settlement consistency
+
+- Accept null optional descriptions in payment session responses.
+- Handle provisional payment results without treating them as final settlement.
+- Validate terminal state transitions and preserve receipt immutability.
+- Retain existing Core ABI, circuits, fee-lock model identifiers, authenticated resource pins, receiving-key format and stored session schema. No contract redeployment or database reset is required.
+
 ## 1.3.10
 
 Upgrade the complete eight-module cohort together: root SDK, primitives, protocol, prover, rpc, session, ipp and paymentrouter. Internal requirements and isolated module checks target `v1.3.10`; the private examples use the same cohort. The Go SDK intentionally skips v1.3.9.
