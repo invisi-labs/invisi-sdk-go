@@ -35,6 +35,37 @@ func TestValidationAndIndependentWindows(t *testing.T) {
 		t.Fatal("mismatched amount accepted")
 	}
 }
+func TestSessionMerchantLogo(t *testing.T) {
+	v, err := DecodeJSON(sessionJSON())
+	if err != nil {
+		t.Fatal(err)
+	}
+	merchant := v.(map[string]any)["merchant"].(map[string]any)
+	const logo = "https://xn--bcher-kva.example/store.png"
+	merchant["logoUrl"] = logo
+	merchant["logourl"] = "https://other.example/alias.png"
+	s, err := ParsePaymentSession(encoded(t, v), origin)
+	if err != nil || s.Merchant.LogoURL == nil || *s.Merchant.LogoURL != logo {
+		t.Fatalf("cross-origin logo lost: %v", err)
+	}
+	for _, bad := range []any{
+		nil, "", 42, map[string]any{}, "/logo.png", "http://cdn.example/store.png",
+		"https://user:pass@cdn.example/store.png", "https://:8080/logo", "https://cdn.example/%ZZ",
+		"https://0x/logo.png", "https://cdn.0x/logo.png", "https://cdn%25.example/logo.png",
+		logo + "?v=1", logo + "#icon", logo + "?", logo + "#",
+	} {
+		merchant["logoUrl"] = bad
+		got, err := ParsePaymentSession(encoded(t, v), origin)
+		if err != nil || got.Merchant.LogoURL != nil || bytes.Contains(encoded(t, got), []byte(`"logoUrl"`)) {
+			t.Errorf("invalid logo was not dropped: %v, %v", bad, err)
+		}
+	}
+	delete(merchant, "name")
+	if _, err := ParsePaymentSession(encoded(t, v), origin); err == nil {
+		t.Fatal("accepted merchant without a name")
+	}
+}
+
 func TestStrictMessages(t *testing.T) {
 	tests := []string{
 		strings.Replace(string(sessionJSON()), `"ippVersion":1`, `"ippVersion":1,"ippVersion":1`, 1),

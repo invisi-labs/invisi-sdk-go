@@ -196,6 +196,59 @@ func TestMerchantReplayAndPaymentRequired(t *testing.T) {
 	}
 }
 
+func TestMerchantLogoAcrossPaymentRequiredAndReads(t *testing.T) {
+	const sessionURL, token = origin + "/session", "SESSION_TOKEN"
+	s, err := ParsePaymentSession(sessionJSON(), origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := CreateCheckoutURL(sessionURL, token, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := &Checkout{IPPVersion: 1, Type: "checkout", SessionURL: sessionURL, CheckoutURL: u, ExpiresAt: s.ExpiresAt}
+	for _, logo := range []string{"http://cdn.example/logo.png", "https://cdn.example/%53ESSION_TOKEN.png"} {
+		s.Merchant.LogoURL = &logo
+		res, err := PaymentRequiredResponse(s, co)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := readResponse(res)
+		if err != nil || bytes.Contains(body, []byte(`"logoUrl"`)) || s.Merchant.LogoURL == nil || *s.Merchant.LogoURL != logo {
+			t.Fatalf("402 did not filter the logo independently: %v", err)
+		}
+	}
+	s.Merchant.LogoURL = new("https://cdn.example/one.png")
+	res, err := PaymentRequiredResponse(s, co)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != "GET" || r.URL.String() != sessionURL {
+			t.Fatal("unexpected request")
+		}
+		return response(200, encoded(t, s)), nil
+	})}
+	c, err := ClientFromPaymentRequired(res, HTTPOptions{HTTPClient: h})
+	if err != nil || !same(c.session, s) {
+		t.Fatalf("402 lost valid logo: %v", err)
+	}
+	for _, logo := range []*string{new("https://cdn.example/two.png"), nil, new("https://cdn.example/one.png")} {
+		s.Merchant.LogoURL = logo
+		if got, err := c.ReadSession(t.Context()); err != nil || !same(got, s) || !same(c.session, s) {
+			t.Fatalf("logo change not reflected in session: %v", err)
+		}
+	}
+	s.Merchant.LogoURL = new("https://cdn.example/" + token)
+	if got, err := c.ReadSession(t.Context()); err != nil || got.Merchant.LogoURL != nil || c.session.Merchant.LogoURL != nil {
+		t.Fatalf("session token in logo was not filtered: %v", err)
+	}
+	s.Merchant.Name = "Other Store"
+	if _, err := c.ReadSession(t.Context()); err == nil {
+		t.Fatal("accepted changed merchant name")
+	}
+}
+
 func TestReturnURLRejectsSessionCredential(t *testing.T) {
 	const sessionURL, token = origin + "/session", "SESSION_TOKEN"
 	checkoutURL, err := CreateCheckoutURL(sessionURL, token, "")
@@ -554,6 +607,33 @@ func TestRecoveryRejectsKnownCreditKeyInSessionLinks(t *testing.T) {
 		}
 	}
 }
+func TestCreditRequestFiltersCachedMerchantLogo(t *testing.T) {
+	s, r := creditMessages(t)
+	s.Status, s.ActiveRequestID = r.Status, &r.RequestID
+	s.Links.Request = &Link{Href: origin + "/read", Method: "GET"}
+	key := r.Credit.CreditSharedKey
+	s.Merchant.LogoURL = new("https://cdn.example/%30" + key[1:])
+	c, err := NewClient(ClientOptions{SessionURL: origin + "/session", Token: "SESSION_TOKEN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.acceptSession(s); err != nil || c.session.Merchant.LogoURL == nil {
+		t.Fatalf("initial credit session: %v", err)
+	}
+	changed := clone(r)
+	changed.Credit.SingleLimit = "1"
+	if _, err := c.acceptRequest(encoded(t, changed)); err == nil || c.session.Merchant.LogoURL == nil {
+		t.Fatal("invalid credit request accepted or changed the cached logo")
+	}
+	if _, err := c.acceptRequest(encoded(t, r)); err != nil || c.session.Merchant.LogoURL != nil {
+		t.Fatalf("cached logo was not screened against the credit key: %v", err)
+	}
+	s.Merchant.LogoURL = new("https://cdn.example/" + key)
+	if err := c.acceptSession(s); err != nil || s.Merchant.LogoURL != nil || c.session.Merchant.LogoURL != nil {
+		t.Fatalf("credit key in refreshed logo was not filtered: %v", err)
+	}
+}
+
 func TestNewCreditRequestRejectsPrivateKeyInExistingSessionLink(t *testing.T) {
 	s, r := creditMessages(t)
 	s.Links.Confirm.Href = origin + "/confirm/" + r.Credit.CreditSharedKey

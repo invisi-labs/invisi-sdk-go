@@ -127,9 +127,12 @@ func ParsePaymentSession(data []byte, origin string) (*PaymentSession, error) {
 	if e != nil || !header(s, "payment_session") || !mode(s["mode"]) || !text(s["sessionId"]) || !status(s, true) || !validOptions(s["options"], discardUnknown, s["mode"]) {
 		return nil, invalid()
 	}
-	merchant, e := object(s["merchant"], discardUnknown, "name")
+	merchant, e := object(s["merchant"], discardUnknown, "name", "logoUrl")
 	if e != nil || !text(merchant["name"]) {
 		return nil, invalid()
+	}
+	if !validLogoURL(merchant["logoUrl"]) {
+		delete(merchant, "logoUrl")
 	}
 	if d := s["description"]; d != nil && !text(d) {
 		return nil, invalid()

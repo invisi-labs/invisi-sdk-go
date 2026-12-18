@@ -78,7 +78,16 @@ func network(v any) bool {
 }
 
 var secretKey = regexp.MustCompile(`(?i)token|secret|key|opening|credential|authorization`)
-var numericReturnHost = regexp.MustCompile(`(?i)(^|\.)([0-9]+|0x[0-9a-f]*)\.?$`)
+var numericHost = regexp.MustCompile(`(?i)(^|\.)([0-9]+|0x[0-9a-f]*)\.?$`)
+
+func validLogoURL(v any) bool {
+	s, ok := v.(string)
+	if !ok || strings.ContainsAny(s, "?#") || ValidateAPIURL(s, "") != nil {
+		return false
+	}
+	u, _ := url.Parse(s)
+	return validHTTPHost(s, u)
+}
 
 func validReturnURL(v any) bool {
 	s, ok := v.(string)
@@ -102,6 +111,10 @@ func validReturnURL(v any) bool {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return true
 	}
+	return validHTTPHost(s, u)
+}
+
+func validHTTPHost(s string, u *url.URL) bool {
 	host := u.Hostname()
 	if host == "" {
 		return false
@@ -113,7 +126,7 @@ func validReturnURL(v any) bool {
 	if strings.Contains(authority[strings.LastIndexByte(authority, '@')+1:], "%") {
 		return false
 	}
-	if numericReturnHost.MatchString(host) {
+	if numericHost.MatchString(host) {
 		ip, err := netip.ParseAddr(strings.TrimSuffix(host, "."))
 		return err == nil && ip.Is4()
 	}

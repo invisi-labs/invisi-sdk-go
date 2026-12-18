@@ -254,6 +254,15 @@ func ClientFromPaymentRequired(res *http.Response, o HTTPOptions) (*Client, erro
 	}
 	return c, nil
 }
+func (m *Merchant) filterLogoSecrets(secrets ...string) {
+	for _, secret := range secrets {
+		if secret != "" && !returnURLWithoutSecret(m.LogoURL, secret) {
+			m.LogoURL = nil
+			return
+		}
+	}
+}
+
 func (c *Client) sessionLinksSafe(s *PaymentSession, creditSharedKey string) bool {
 	if s == nil {
 		return false
@@ -281,7 +290,7 @@ func (c *Client) acceptSession(s *PaymentSession) error {
 	}
 	old := c.session
 	if old != nil {
-		if old.SessionID != s.SessionID || old.Mode != s.Mode || old.CreatedAt != s.CreatedAt || old.ExpiresAt != s.ExpiresAt || !same(old.Merchant, s.Merchant) || !same(old.Description, s.Description) || !same(old.ReturnURL, s.ReturnURL) || !same(old.Options, s.Options) || old.ActiveRequestID != nil && !same(old.ActiveRequestID, s.ActiveRequestID) {
+		if old.SessionID != s.SessionID || old.Mode != s.Mode || old.CreatedAt != s.CreatedAt || old.ExpiresAt != s.ExpiresAt || old.Merchant.Name != s.Merchant.Name || !same(old.Description, s.Description) || !same(old.ReturnURL, s.ReturnURL) || !same(old.Options, s.Options) || old.ActiveRequestID != nil && !same(old.ActiveRequestID, s.ActiveRequestID) {
 			return invalid()
 		}
 		if (old.Status == "succeeded" || old.Status == "failed") && (old.Status != s.Status || !same(old.FailureReason, s.FailureReason)) {
@@ -299,6 +308,7 @@ func (c *Client) acceptSession(s *PaymentSession) error {
 			return invalid()
 		}
 	}
+	s.Merchant.filterLogoSecrets(c.token, key)
 	c.session = clone(s)
 	if s.Links.Request != nil {
 		c.requestURL = s.Links.Request.Href
@@ -353,6 +363,9 @@ func (c *Client) acceptRequest(b []byte) (*Request, error) {
 		if !same(a, z) || (old.Status == "succeeded" || old.Status == "failed") && (old.Status != r.Status || !same(old.FailureReason, r.FailureReason)) {
 			return nil, invalid()
 		}
+	}
+	if r.Credit != nil {
+		c.session.Merchant.filterLogoSecrets(r.Credit.CreditSharedKey)
 	}
 	c.request = clone(r)
 	c.option = r.OptionID
@@ -584,11 +597,16 @@ func PaymentRequiredResponse(s *PaymentSession, c *Checkout) (*http.Response, er
 	if session.ExpiresAt != co.ExpiresAt || session.Status == "succeeded" || session.Status == "failed" {
 		return nil, invalid()
 	}
-	if session.ReturnURL != nil {
+	if session.ReturnURL != nil || session.Merchant.LogoURL != nil {
 		entry, err := ParseCheckoutEntry(co.CheckoutURL)
 		if err != nil || !returnURLWithoutSecret(session.ReturnURL, entry.Token) {
 			return nil, invalid()
 		}
+		session.Merchant.filterLogoSecrets(entry.Token)
+	}
+	b, e = EncodeJSON(session)
+	if e != nil {
+		return nil, e
 	}
 	return &http.Response{StatusCode: 402, Header: http.Header{"Content-Type": []string{"application/json"}, "Cache-Control": []string{"no-store"}, "Link": []string{"<" + co.SessionURL + ">; rel=\"ipp-session\", <" + co.CheckoutURL + ">; rel=\"ipp-checkout\""}}, Body: io.NopCloser(bytes.NewReader(b))}, nil
 }

@@ -42,7 +42,8 @@ type Option struct {
 	Credit  *CreditTerms `json:"credit,omitempty"`
 }
 type Merchant struct {
-	Name string `json:"name"`
+	Name    string  `json:"name"`
+	LogoURL *string `json:"logoUrl,omitempty"`
 }
 type SessionLinks struct {
 	Confirm Link  `json:"confirm"`
