@@ -141,7 +141,15 @@ func decodeValue(d *json.Decoder, depth int) (any, error) {
 	}
 	return tok, nil
 }
-func object(v any, required string, optional ...string) (map[string]any, error) {
+
+type unknownFieldPolicy uint8
+
+const (
+	rejectUnknown unknownFieldPolicy = iota
+	discardUnknown
+)
+
+func object(v any, policy unknownFieldPolicy, required string, optional ...string) (map[string]any, error) {
 	m, ok := v.(map[string]any)
 	if !ok {
 		return nil, invalid()
@@ -160,7 +168,10 @@ func object(v any, required string, optional ...string) (map[string]any, error) 
 	}
 	for k := range m {
 		if !allowed[k] {
-			return nil, invalid()
+			if policy != discardUnknown {
+				return nil, invalid()
+			}
+			delete(m, k)
 		}
 	}
 	return m, nil

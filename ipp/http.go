@@ -151,11 +151,11 @@ func (t transport) send(ctx context.Context, u, token, method string, body any, 
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		v, _ := DecodeJSON(b)
-		m, e := object(v, "ippVersion type error")
+		m, e := object(v, discardUnknown, "ippVersion type error")
 		if e != nil || !header(m, "error") {
 			return nil, nil, invalid()
 		}
-		details, e := object(m["error"], "code message retryable")
+		details, e := object(m["error"], discardUnknown, "code message retryable")
 		if e != nil || !text(details["code"]) || !text(details["message"]) {
 			return nil, nil, invalid()
 		}
@@ -448,7 +448,7 @@ func (c *Client) SubmitCredential(ctx context.Context, value Credential, key str
 	if e != nil {
 		return nil, e
 	}
-	ack, e := object(v, "ippVersion type sessionId requestId status")
+	ack, e := object(v, discardUnknown, "ippVersion type sessionId requestId status")
 	if e != nil || !header(ack, "credential_acknowledgement") || ack["status"] != "accepted" || ack["sessionId"] != c.request.SessionID || ack["requestId"] != c.request.RequestID {
 		return nil, invalid()
 	}

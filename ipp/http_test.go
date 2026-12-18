@@ -1,6 +1,7 @@
 package ipp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,10 +72,17 @@ func TestSessionHTTPAndRecovery(t *testing.T) {
 	}
 }
 func TestHTTPRejectsUnsafeResponseAndSanitizes(t *testing.T) {
+	const extended = `{"ippVersion":1,"type":"error","extra":"private","error":{"code":"unavailable","message":"SESSION_TOKEN private","retryable":true,"extra":{}}}`
 	for _, test := range []struct {
 		name string
 		res  *http.Response
-	}{{"redirect", response(302, sessionJSON())}, {"oversize", response(200, []byte(strings.Repeat("x", MaxResponseBytes+1)))}, {"error", response(503, []byte(`{"ippVersion":1,"type":"error","error":{"code":"unavailable","message":"SESSION_TOKEN private","retryable":true}}`))}} {
+		want Error
+	}{
+		{"redirect", response(302, sessionJSON()), Error{Code: "invalid_message"}},
+		{"oversize", response(200, []byte(strings.Repeat("x", MaxResponseBytes+1))), Error{Code: "invalid_message"}},
+		{"error", response(503, []byte(extended)), Error{Code: "unavailable", Retryable: true, Status: 503}},
+		{"bad retryable", response(503, []byte(strings.Replace(extended, `true`, `"true"`, 1))), Error{Code: "invalid_message"}},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			h := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) { return test.res, nil })}
 			c, e := NewClient(ClientOptions{SessionURL: origin + "/custom/session", Token: "SESSION_TOKEN", HTTPClient: h})
@@ -82,8 +90,9 @@ func TestHTTPRejectsUnsafeResponseAndSanitizes(t *testing.T) {
 				t.Fatal(e)
 			}
 			_, e = c.ReadSession(context.Background())
-			if e == nil || strings.Contains(e.Error(), "SESSION_TOKEN") || strings.Contains(e.Error(), "private") {
-				t.Fatal(e)
+			var got *Error
+			if !errors.As(e, &got) || *got != test.want || strings.Contains(e.Error(), "SESSION_TOKEN") || strings.Contains(e.Error(), "private") {
+				t.Fatalf("unexpected error: %#v", e)
 			}
 		})
 	}
@@ -120,15 +129,14 @@ func TestImmutableTermsAndTerminalReceipt(t *testing.T) {
 		if n == 2 {
 			out.Options[0].Amount = "2"
 		}
-		b, _ := json.Marshal(out)
-		return response(200, b), nil
+		return response(200, extendedJSON(t, out, n)), nil
 	})}
 	c, _ := NewClient(ClientOptions{SessionURL: origin + "/custom/session", Token: "SESSION_TOKEN", HTTPClient: h})
 	if _, e := c.ReadSession(context.Background()); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := c.ReadSession(context.Background()); e == nil {
-		t.Fatal("terms mutation accepted")
+	if _, e := c.ReadSession(context.Background()); e == nil || !same(c.session, s) {
+		t.Fatal("terms mutation accepted or cached")
 	}
 }
 func TestMerchantReplayAndPaymentRequired(t *testing.T) {
@@ -280,15 +288,14 @@ func TestTerminalStateAndReceiptImmutable(t *testing.T) {
 			if n > 1 {
 				change(v)
 			}
-			b, _ := json.Marshal(v)
-			return response(200, b), nil
+			return response(200, extendedJSON(t, v, n)), nil
 		})}
 		c, _ := NewClient(ClientOptions{SessionURL: origin + "/session", Token: "SESSION_TOKEN", HTTPClient: h})
 		if _, e := c.ReadSession(context.Background()); e != nil {
 			t.Fatal(e)
 		}
-		if _, e := c.ReadSession(context.Background()); e == nil {
-			t.Fatal("terminal state or receipt changed")
+		if _, e := c.ReadSession(context.Background()); e == nil || !same(c.session, s) {
+			t.Fatal("terminal state or receipt mutation accepted or cached")
 		}
 	}
 }
@@ -329,6 +336,36 @@ func TestCredentialOptionalKeyAndAssociation(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestCredentialAcknowledgementExtensions(t *testing.T) {
+	const body = `{"ippVersion":1,"type":"credential_acknowledgement","sessionId":"ses_test","requestId":"req_test","status":"accepted","extra":{},"requestid":"other"}`
+	request, err := ParsePaymentRequest(requestJSON(), origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential := Credential{IPPVersion: 1, Type: "credential", Mode: Payment, Method: "invisi", SessionID: request.SessionID, RequestID: request.RequestID, Proof: Proof{Type: "note", TransactionHash: hash, Commitment: hash}}
+	submit := func(reply string) (*CredentialAcknowledgement, error) {
+		h := &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			return response(202, []byte(reply)), nil
+		})}
+		c, err := NewClient(ClientOptions{SessionURL: origin + "/session", Token: "SESSION_TOKEN", HTTPClient: h})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.request = request
+		return c.SubmitCredential(context.Background(), credential, "")
+	}
+	ack, err := submit(body)
+	if err != nil || ack == nil || ack.RequestID != request.RequestID || ack.SessionID != request.SessionID || ack.Status != "accepted" {
+		t.Fatalf("unexpected acknowledgement: %#v, %v", ack, err)
+	}
+	for _, value := range []string{"ses_test", "req_test", "accepted"} {
+		if _, err := submit(strings.Replace(body, value, "wrong", 1)); err == nil {
+			t.Fatalf("accepted acknowledgement with invalid %q", value)
+		}
+	}
+}
+
 func TestRetryableErrorPollingRecoversByGET(t *testing.T) {
 	n := 0
 	h := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
@@ -336,8 +373,9 @@ func TestRetryableErrorPollingRecoversByGET(t *testing.T) {
 		if r.Method != "GET" {
 			t.Fatal("poll mutated")
 		}
-		if n == 1 {
-			res := response(503, []byte(`{"ippVersion":1,"type":"error","error":{"code":"busy","message":"private SESSION_TOKEN","retryable":true}}`))
+		if n <= 2 {
+			busy := ErrorMessage{IPPVersion: 1, Type: "error", Error: ErrorDetails{Code: "busy", Message: "private SESSION_TOKEN", Retryable: true}}
+			res := response([]int{429, 503}[n-1], extendedJSON(t, busy, n))
 			res.Header.Set("Retry-After", "0")
 			return res, nil
 		}
@@ -345,12 +383,11 @@ func TestRetryableErrorPollingRecoversByGET(t *testing.T) {
 		s.Status = "failed"
 		reason := "expired"
 		s.FailureReason = &reason
-		b, _ := json.Marshal(s)
-		return response(200, b), nil
+		return response(200, extendedJSON(t, s, n)), nil
 	})}
 	c, _ := NewClient(ClientOptions{SessionURL: origin + "/session", Token: "SESSION_TOKEN", HTTPClient: h})
 	s, e := c.WaitForResult(context.Background(), WaitOptions{Timeout: time.Second})
-	if e != nil || s.Status != "failed" || n != 2 {
+	if e != nil || s.Status != "failed" || n != 3 {
 		t.Fatal(s, e, n)
 	}
 }
@@ -525,5 +562,190 @@ func TestNewCreditRequestRejectsPrivateKeyInExistingSessionLink(t *testing.T) {
 	b, _ := json.Marshal(r)
 	if _, e := c.acceptRequest(b); e == nil {
 		t.Fatal("new key did not screen existing link")
+	}
+}
+
+func TestBuyerResponseExtensions(t *testing.T) {
+	t.Run("payment", func(t *testing.T) {
+		s, err := ParsePaymentSession(sessionJSON(), origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := ParsePaymentRequest(requestJSON(), origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testBuyerFlow(t, s, r, confirmedPaymentSession(t).Receipt)
+	})
+	for _, initial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("credit/initial=%t", initial), func(t *testing.T) {
+			s, r := creditMessages(t)
+			receipt := new(Receipt)
+			if err := json.Unmarshal(encoded(t, initialReceiptMap()), receipt); err != nil {
+				t.Fatal(err)
+			}
+			receipt.ExpiresAt = r.Credit.ExpiresAt
+			if initial {
+				s.Options[0].Credit.InitialPayment = &InitialPaymentTerms{Amount: "5"}
+				r.Credit.InitialPayment = &InitialPaymentTerms{Amount: "5"}
+			} else {
+				receipt.InitialPayment = nil
+				receipt.CreditStatus = "active"
+			}
+			testBuyerFlow(t, s, r, receipt)
+		})
+	}
+}
+
+func testBuyerFlow(t *testing.T, open *PaymentSession, request *Request, receipt *Receipt) {
+	t.Helper()
+	const sessionURL, location = origin + "/session", origin + "/from-confirm"
+	active := clone(open)
+	active.Status, active.ActiveRequestID = request.Status, &request.RequestID
+	active.Links.Request = &Link{Method: "GET", Href: origin + "/from-session"}
+	processing := clone(active)
+	processing.Status = "processing"
+	provisional := clone(active)
+	provisional.Status, provisional.Receipt, provisional.EvidenceStatus = "succeeded", receipt, new("provisional")
+	confirmed := clone(provisional)
+	confirmed.EvidenceStatus = new("confirmed")
+	proof := Proof{Type: "note", TransactionHash: receipt.TransactionHash, Commitment: receipt.Commitment}
+	if request.Mode == Credit {
+		proof.Type, proof.Owner, proof.GrantID = "credit_created", receipt.Owner, receipt.GrantID
+	}
+	credential := Credential{IPPVersion: 1, Type: "credential", Mode: request.Mode, Method: request.Method, SessionID: open.SessionID, RequestID: request.RequestID, Proof: proof}
+	ack := &CredentialAcknowledgement{IPPVersion: 1, Type: "credential_acknowledgement", SessionID: open.SessionID, RequestID: request.RequestID, Status: "accepted"}
+
+	steps := []struct {
+		method, url string
+		status      int
+		body        []byte
+	}{
+		{"GET", sessionURL, 200, encoded(t, open)},
+		{"POST", open.Links.Confirm.Href, 201, extendedJSON(t, request, 1)},
+		{"GET", location, 200, extendedJSON(t, request, 2)},
+		{"GET", sessionURL, 200, extendedJSON(t, active, 1)},
+		{"GET", active.Links.Request.Href, 200, encoded(t, request)},
+		{"POST", request.Links.Credentials.Href, 202, extendedJSON(t, ack, 1)},
+		{"GET", sessionURL, 200, extendedJSON(t, processing, 2)},
+		{"GET", sessionURL, 200, extendedJSON(t, provisional, 3)},
+		{"GET", sessionURL, 200, encoded(t, confirmed)},
+	}
+	h := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		if len(steps) == 0 || r.Method != steps[0].method || r.URL.String() != steps[0].url {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		step := steps[0]
+		steps = steps[1:]
+		res := response(step.status, step.body)
+		if r.Method == "POST" {
+			if r.Body == nil {
+				t.Fatal("missing POST body")
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if step.status == 201 {
+				confirm, err := DecodeJSON(body)
+				if err != nil || !same(confirm, map[string]any{"optionId": request.OptionID}) {
+					t.Fatal("unexpected confirmation body")
+				}
+				res.Header.Set("Location", location)
+			} else if sent, err := ParseCredential(body, request); err != nil || !same(sent, &credential) {
+				t.Fatal("unexpected credential body")
+			}
+		}
+		return res, nil
+	})}
+	checkout, err := CreateCheckoutURL(sessionURL, "SESSION_TOKEN", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	required := response(402, extendedJSON(t, open, 1))
+	required.Header.Set("Link", fmt.Sprintf(`<%s>; rel="ipp-session", <%s>; rel="ipp-checkout"`, sessionURL, checkout))
+	c, err := ClientFromPaymentRequired(required, HTTPOptions{HTTPClient: h})
+	if err != nil || !same(c.session, open) {
+		t.Fatalf("402 session: %v", err)
+	}
+	check := func(got, cached, want any, err error) {
+		t.Helper()
+		if err != nil || !same(got, want) || !same(cached, want) || !bytes.Equal(encoded(t, got), encoded(t, want)) {
+			t.Fatalf("unexpected %T or cached value: %v", want, err)
+		}
+	}
+	ctx := t.Context()
+	s, err := c.ReadSession(ctx)
+	check(s, c.session, open, err)
+	r, err := c.Confirm(ctx, request.OptionID, "confirm-key")
+	check(r, c.request, request, err)
+	r, err = c.ReadRequest(ctx)
+	check(r, c.request, request, err)
+	s, err = c.ReadSession(ctx)
+	check(s, c.session, active, err)
+	r, err = c.ReadRequest(ctx)
+	check(r, c.request, request, err)
+
+	got, err := c.SubmitCredential(ctx, credential, "")
+	if err != nil || !same(got, ack) {
+		t.Fatalf("credential acknowledgement: %v", err)
+	}
+	s, err = c.WaitForResult(ctx, WaitOptions{Interval: time.Millisecond, Timeout: time.Second})
+	check(s, c.session, confirmed, err)
+	if len(steps) != 0 {
+		t.Fatalf("skipped %d HTTP calls", len(steps))
+	}
+}
+
+func TestReadRequestRejectsChangedTermsWithExtensions(t *testing.T) {
+	payment, err := ParsePaymentSession(sessionJSON(), origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pay, err := ParsePaymentRequest(requestJSON(), origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credit, grant := creditMessages(t)
+	credit.Options[0].Credit.InitialPayment = &InitialPaymentTerms{Amount: "5"}
+	grant.Credit.InitialPayment = &InitialPaymentTerms{Amount: "5"}
+	for _, test := range []struct {
+		name    string
+		session *PaymentSession
+		request *Request
+		change  func(*Request)
+	}{
+		{"recipient", payment, pay, func(r *Request) { r.Payment.Recipient.Identity = "0x" + strings.Repeat("02", 32) }},
+		{"limit", credit, grant, func(r *Request) { r.Credit.SingleLimit = "1" }},
+		{"initial payment", credit, grant, func(r *Request) { r.Credit.InitialPayment.Amount = "6" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			active := clone(test.session)
+			active.Status, active.ActiveRequestID = test.request.Status, &test.request.RequestID
+			active.Links.Request = &Link{Method: "GET", Href: origin + "/read"}
+			body := extendedJSON(t, test.request, 1)
+			h := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/session" {
+					return response(200, encoded(t, active)), nil
+				}
+				return response(200, body), nil
+			})}
+			c, err := NewClient(ClientOptions{SessionURL: origin + "/session", Token: "SESSION_TOKEN", HTTPClient: h})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.ReadRequest(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			changed := clone(test.request)
+			test.change(changed)
+			body = extendedJSON(t, changed, 2)
+			if _, err := ParsePaymentRequest(body, origin); err != nil {
+				t.Fatal("changed request must be valid in isolation", err)
+			}
+			if _, err := c.ReadRequest(t.Context()); err == nil || !same(c.request, test.request) || !same(c.session, active) {
+				t.Fatal("changed terms accepted or cached")
+			}
+		})
 	}
 }

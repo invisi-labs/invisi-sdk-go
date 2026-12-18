@@ -223,7 +223,7 @@ func idempotency(s string) bool {
 	return true
 }
 func link(v any, method, origin string) bool {
-	m, e := object(v, "href method")
+	m, e := object(v, discardUnknown, "href method")
 	if e != nil || m["method"] != method {
 		return false
 	}

@@ -10,8 +10,18 @@ import (
 	"github.com/invisi-labs/invisi-sdk-go/primitives"
 )
 
-func validCredit(v any, extra string) bool {
-	c, e := object(v, "spender availableCredit unlimited singleLimit dailyLimit monthlyLimit expiresAt "+extra, "initialPayment")
+func hasAnyField(v any, fields string) bool {
+	m, _ := v.(map[string]any)
+	for _, key := range strings.Fields(fields) {
+		if _, ok := m[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func validCredit(v any, policy unknownFieldPolicy, extra string) bool {
+	c, e := object(v, policy, "spender availableCredit unlimited singleLimit dailyLimit monthlyLimit expiresAt "+extra, "initialPayment")
 	if e != nil {
 		return false
 	}
@@ -27,25 +37,24 @@ func validCredit(v any, extra string) bool {
 		return false
 	}
 	if initial, ok := c["initialPayment"]; ok {
-		terms, e := object(initial, "amount")
+		if hasAnyField(initial, "recipient maxFeeAmount") {
+			return false
+		}
+		terms, e := object(initial, policy, "amount")
 		if e != nil || !integer(terms["amount"], 126, true) {
 			return false
 		}
 	}
 	return integer(c["singleLimit"], 126, false) && integer(c["dailyLimit"], 126, false) && integer(c["monthlyLimit"], 126, false) && timestamp(c["expiresAt"])
 }
-func validOptions(v any, m any) bool {
+func validOptions(v any, policy unknownFieldPolicy, m any) bool {
 	a, ok := v.([]any)
 	if !ok || len(a) < 1 || len(a) > 100 {
 		return false
 	}
 	ids := map[string]bool{}
 	for _, v := range a {
-		extra := "amount"
-		if m == "credit" {
-			extra = "credit"
-		}
-		o, e := object(v, "id method network asset "+extra)
+		o, e := object(v, policy, "id method network asset", "amount credit")
 		if e != nil || !text(o["id"]) || o["method"] != "invisi" || !network(o["network"]) {
 			return false
 		}
@@ -54,30 +63,32 @@ func validOptions(v any, m any) bool {
 			return false
 		}
 		ids[id] = true
-		a, e := object(o["asset"], "address symbol decimals")
+		a, e := object(o["asset"], policy, "address symbol decimals")
 		if e != nil || !hex(a["address"], 20, true) || !text(a["symbol"]) || !number(a["decimals"], 255) {
 			return false
 		}
 		if m == "payment" {
-			if !integer(o["amount"], 128, true) {
+			if _, mixed := o["credit"]; mixed || !integer(o["amount"], 128, true) {
 				return false
 			}
-		} else if !validCredit(o["credit"], "") {
+		} else if _, mixed := o["amount"]; mixed || !validCredit(o["credit"], policy, "") {
 			return false
 		}
 	}
 	return true
 }
 func validReceipt(v any, m any) bool {
-	extra := ""
-	if m == "credit" {
-		extra = "creditId creditStatus owner grantId verificationBlock expiresAt"
+	if hasAnyField(v, "receiptId revocationSlot") {
+		return false
 	}
-	optional := ""
+	const creditFields = "creditId creditStatus owner grantId verificationBlock expiresAt"
+	extra, optional := "", ""
 	if m == "credit" {
-		optional = "initialPayment"
+		extra, optional = creditFields, "initialPayment"
+	} else if hasAnyField(v, creditFields+" initialPayment") {
+		return false
 	}
-	r, e := object(v, "network protocolAddress transactionHash commitment blockNumber blockHash completedAt "+extra, optional)
+	r, e := object(v, discardUnknown, "network protocolAddress transactionHash commitment blockNumber blockHash completedAt "+extra, optional)
 	if e != nil || !network(r["network"]) || !hex(r["protocolAddress"], 20, true) || !hex(r["transactionHash"], 32, true) || !field(r["commitment"]) || !integer(r["blockNumber"], 64, false) || !hex(r["blockHash"], 32, true) || !timestamp(r["completedAt"]) {
 		return false
 	}
@@ -86,7 +97,10 @@ func validReceipt(v any, m any) bool {
 			return false
 		}
 		if initial, ok := r["initialPayment"]; ok {
-			draw, e := object(initial, "noteCommitment grossAmount netAmount feeAmount feeRecipient")
+			if hasAnyField(initial, "recipient") {
+				return false
+			}
+			draw, e := object(initial, discardUnknown, "noteCommitment grossAmount netAmount feeAmount feeRecipient")
 			if e != nil || !field(draw["noteCommitment"]) || draw["noteCommitment"] == r["commitment"] || !integer(draw["grossAmount"], 126, true) || !integer(draw["netAmount"], 126, true) || !integer(draw["feeAmount"], 126, false) || !hex(draw["feeRecipient"], 20, false) {
 				return false
 			}
@@ -97,7 +111,7 @@ func validReceipt(v any, m any) bool {
 				return false
 			}
 		}
-		b, e := object(r["verificationBlock"], "number hash timestamp")
+		b, e := object(r["verificationBlock"], discardUnknown, "number hash timestamp")
 		if e != nil || !integer(b["number"], 64, false) || !hex(b["hash"], 32, true) || !timestamp(b["timestamp"]) {
 			return false
 		}
@@ -109,11 +123,11 @@ func ParsePaymentSession(data []byte, origin string) (*PaymentSession, error) {
 	if e != nil {
 		return nil, e
 	}
-	s, e := object(v, "ippVersion type mode sessionId status merchant options activeRequestId createdAt expiresAt links failureReason receipt evidenceStatus exceptionSummary", "description returnUrl")
-	if e != nil || !header(s, "payment_session") || !mode(s["mode"]) || !text(s["sessionId"]) || !status(s, true) || !validOptions(s["options"], s["mode"]) {
+	s, e := object(v, discardUnknown, "ippVersion type mode sessionId status merchant options activeRequestId createdAt expiresAt links failureReason receipt evidenceStatus exceptionSummary", "description returnUrl")
+	if e != nil || !header(s, "payment_session") || !mode(s["mode"]) || !text(s["sessionId"]) || !status(s, true) || !validOptions(s["options"], discardUnknown, s["mode"]) {
 		return nil, invalid()
 	}
-	merchant, e := object(s["merchant"], "name")
+	merchant, e := object(s["merchant"], discardUnknown, "name")
 	if e != nil || !text(merchant["name"]) {
 		return nil, invalid()
 	}
@@ -126,7 +140,7 @@ func ParsePaymentSession(data []byte, origin string) (*PaymentSession, error) {
 	if !timestamp(s["createdAt"]) || !timestamp(s["expiresAt"]) || !before(s["createdAt"], s["expiresAt"]) {
 		return nil, invalid()
 	}
-	links, e := object(s["links"], "confirm request")
+	links, e := object(s["links"], discardUnknown, "confirm request")
 	if e != nil || !link(links["confirm"], "POST", origin) {
 		return nil, invalid()
 	}
@@ -146,7 +160,7 @@ func ParsePaymentSession(data []byte, origin string) (*PaymentSession, error) {
 	} else if s["receipt"] != nil || s["evidenceStatus"] != nil {
 		return nil, invalid()
 	}
-	ex, e := object(s["exceptionSummary"], "count unresolvedCount")
+	ex, e := object(s["exceptionSummary"], discardUnknown, "count unresolvedCount")
 	if e != nil || !number(ex["count"], 9007199254740991) || !number(ex["unresolvedCount"], 9007199254740991) {
 		return nil, invalid()
 	}
@@ -163,11 +177,14 @@ func ParsePaymentRequest(data []byte, origin string) (*Request, error) {
 	if e != nil {
 		return nil, e
 	}
-	r, e := object(v, "ippVersion type mode method sessionId requestId optionId status createdAt expiresAt links failureReason", "payment credit")
+	if hasAnyField(v, "action") {
+		return nil, invalid()
+	}
+	r, e := object(v, discardUnknown, "ippVersion type mode method sessionId requestId optionId status createdAt expiresAt links failureReason", "payment credit")
 	if e != nil || !mode(r["mode"]) || r["method"] != "invisi" || !text(r["sessionId"]) || !text(r["requestId"]) || !text(r["optionId"]) || !status(r, false) || !timestamp(r["createdAt"]) || !timestamp(r["expiresAt"]) || !before(r["createdAt"], r["expiresAt"]) {
 		return nil, invalid()
 	}
-	l, e := object(r["links"], "credentials")
+	l, e := object(r["links"], discardUnknown, "credentials")
 	if e != nil || !link(l["credentials"], "POST", origin) {
 		return nil, invalid()
 	}
@@ -178,11 +195,14 @@ func ParsePaymentRequest(data []byte, origin string) (*Request, error) {
 		if _, ok := r["credit"]; ok {
 			return nil, invalid()
 		}
-		p, e := object(r["payment"], "network protocolAddress tokenAddress amount recipient")
+		p, e := object(r["payment"], discardUnknown, "network protocolAddress tokenAddress amount recipient")
 		if e != nil || !network(p["network"]) || !hex(p["protocolAddress"], 20, true) || !hex(p["tokenAddress"], 20, true) || !integer(p["amount"], 128, true) {
 			return nil, invalid()
 		}
-		rec, e := object(p["recipient"], "type identity")
+		if hasAnyField(p["recipient"], "nonce") {
+			return nil, invalid()
+		}
+		rec, e := object(p["recipient"], discardUnknown, "type identity")
 		if e != nil || rec["type"] != "identity" || !field(rec["identity"]) {
 			return nil, invalid()
 		}
@@ -193,7 +213,7 @@ func ParsePaymentRequest(data []byte, origin string) (*Request, error) {
 		if _, ok := r["payment"]; ok {
 			return nil, invalid()
 		}
-		if !validCredit(r["credit"], "operation network protocolAddress tokenAddress creditSharedKey") {
+		if !validCredit(r["credit"], discardUnknown, "operation network protocolAddress tokenAddress creditSharedKey") {
 			return nil, invalid()
 		}
 		c := r["credit"].(map[string]any)
@@ -265,7 +285,7 @@ func ParseCheckout(data []byte) (*Checkout, error) {
 	if e != nil {
 		return nil, e
 	}
-	c, e := object(v, "ippVersion type sessionUrl checkoutUrl expiresAt")
+	c, e := object(v, discardUnknown, "ippVersion type sessionUrl checkoutUrl expiresAt")
 	if e != nil || !header(c, "checkout") || !timestamp(c["expiresAt"]) {
 		return nil, invalid()
 	}
@@ -287,8 +307,8 @@ func ParseCheckoutInput(data []byte) (*CheckoutInput, error) {
 	if e != nil {
 		return nil, e
 	}
-	c, e := object(v, "ippVersion mode options expiresAt", "description returnUrl")
-	if e != nil || c["ippVersion"] != json.Number("1") || !mode(c["mode"]) || !validOptions(c["options"], c["mode"]) || !timestamp(c["expiresAt"]) {
+	c, e := object(v, rejectUnknown, "ippVersion mode options expiresAt", "description returnUrl")
+	if e != nil || c["ippVersion"] != json.Number("1") || !mode(c["mode"]) || !validOptions(c["options"], rejectUnknown, c["mode"]) || !timestamp(c["expiresAt"]) {
 		return nil, invalid()
 	}
 	if d, ok := c["description"]; ok && !text(d) {
@@ -304,7 +324,7 @@ func ParseCredential(data []byte, r *Request) (*Credential, error) {
 	if e != nil {
 		return nil, e
 	}
-	c, e := object(v, "ippVersion type mode method sessionId requestId proof")
+	c, e := object(v, rejectUnknown, "ippVersion type mode method sessionId requestId proof")
 	if e != nil || !header(c, "credential") || !mode(c["mode"]) || c["method"] != "invisi" || !text(c["sessionId"]) || !text(c["requestId"]) {
 		return nil, invalid()
 	}
@@ -314,7 +334,7 @@ func ParseCredential(data []byte, r *Request) (*Credential, error) {
 		extra = "owner grantId"
 		kind = "credit_created"
 	}
-	p, e := object(c["proof"], "type transactionHash commitment", extra)
+	p, e := object(c["proof"], rejectUnknown, "type transactionHash commitment", extra)
 	if e != nil || p["type"] != kind || !hex(p["transactionHash"], 32, true) || !field(p["commitment"]) {
 		return nil, invalid()
 	}

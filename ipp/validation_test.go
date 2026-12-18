@@ -1,6 +1,7 @@
 package ipp
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -41,7 +42,12 @@ func TestStrictMessages(t *testing.T) {
 		strings.Replace(string(sessionJSON()), `"ippVersion":1`, `"ippVersion":2.0`, 1),
 		strings.Replace(string(sessionJSON()), `"count":0`, `"count":-1`, 1),
 		strings.Replace(string(sessionJSON()), `"name":"Store"`, `"name":"\ud800"`, 1),
-		strings.Replace(string(sessionJSON()), `"name":"Store"`, `"name":"Store","unknown":1`, 1),
+		strings.Replace(string(sessionJSON()), `"sessionId":`, `"sessionid":`, 1),
+		strings.Replace(string(sessionJSON()), `"name":`, `"unknown":{"x":1,"\u0078":2},"name":`, 1),
+		strings.Replace(string(sessionJSON()), `"name":`, `"unknown":"\ud800","name":`, 1),
+		strings.Replace(string(sessionJSON()), `"name":`, `"unknown":1e999,"name":`, 1),
+		strings.Replace(string(sessionJSON()), `"name":`, `"unknown":`+strings.Repeat("[", 65)+strings.Repeat("]", 65)+`,"name":`, 1),
+		strings.Replace(string(sessionJSON()), `"name":`, `"unknown":"`+strings.Repeat("a", MaxResponseBytes)+`","name":`, 1),
 		strings.Replace(string(sessionJSON()), `"amount":"10000000"`, `"amount":"01"`, 1),
 		strings.Replace(string(sessionJSON()), `"decimals":6`, `"decimals":256`, 1),
 		strings.Replace(string(sessionJSON()), `"activeRequestId":null,`, "", 1),
@@ -50,6 +56,125 @@ func TestStrictMessages(t *testing.T) {
 	for i, data := range tests {
 		if _, e := ParsePaymentSession([]byte(data), origin); e == nil {
 			t.Errorf("accepted invalid case %d", i)
+		}
+	}
+}
+
+func extendedJSON(t *testing.T, value, extension any) []byte {
+	t.Helper()
+	raw, err := DecodeJSON(encoded(t, value))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var extend func(any)
+	extend = func(v any) {
+		switch obj := v.(type) {
+		case []any:
+			for _, item := range obj {
+				extend(item)
+			}
+		case map[string]any:
+			for _, child := range obj {
+				extend(child)
+			}
+			obj["unknown"] = extension
+		}
+	}
+	extend(raw)
+	return encoded(t, raw)
+}
+
+func TestResponseExtensions(t *testing.T) {
+	extra := []any{true, nil, map[string]any{"x": 1}}
+	payment := confirmedPaymentSession(t)
+	pay, err := ParsePaymentRequest(requestJSON(), origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credit, grant := creditMessages(t)
+	credit.Options[0].Credit.InitialPayment = &InitialPaymentTerms{Amount: "5"}
+	grant.Credit.InitialPayment = &InitialPaymentTerms{Amount: "5"}
+	credit.Status, credit.EvidenceStatus = payment.Status, payment.EvidenceStatus
+	credit.ActiveRequestID, credit.Links.Request = &grant.RequestID, payment.Links.Request
+	credit.Receipt = new(Receipt)
+	if err := json.Unmarshal(encoded(t, initialReceiptMap()), credit.Receipt); err != nil {
+		t.Fatal(err)
+	}
+	for _, session := range []*PaymentSession{payment, credit} {
+		got, err := ParsePaymentSession(extendedJSON(t, session, extra), origin)
+		if err != nil || !bytes.Equal(encoded(t, got), encoded(t, session)) {
+			t.Fatalf("%s session with extensions: %v", session.Mode, err)
+		}
+	}
+	for _, request := range []*Request{pay, grant} {
+		got, err := ParsePaymentRequest(extendedJSON(t, request, extra), origin)
+		if err != nil || !bytes.Equal(encoded(t, got), encoded(t, request)) {
+			t.Fatalf("%s request with extensions: %v", request.Mode, err)
+		}
+	}
+}
+
+func TestResponseRejectsConflictingFieldsEvenWhenNull(t *testing.T) {
+	payment := string(encoded(t, confirmedPaymentSession(t)))
+	credit, _ := creditMessages(t)
+	for _, raw := range []string{
+		strings.Replace(payment, `"amount":`, `"credit":null,"amount":`, 1),
+		strings.Replace(string(encoded(t, credit)), `"credit":`, `"amount":null,"credit":`, 1),
+		strings.Replace(payment, `"receipt":{`, `"receipt":{"initialPayment":null,`, 1),
+		strings.Replace(payment, `"receipt":{`, `"receipt":{"creditId":null,`, 1),
+	} {
+		if _, err := ParsePaymentSession([]byte(raw), origin); err == nil {
+			t.Error("accepted conflicting session fields")
+		}
+	}
+	for _, field := range []string{"credit", "action"} {
+		raw := strings.Replace(string(requestJSON()), `"payment":`, `"`+field+`":null,"payment":`, 1)
+		if _, err := ParsePaymentRequest([]byte(raw), origin); err == nil {
+			t.Errorf("accepted null %s in payment request", field)
+		}
+	}
+}
+
+func TestResponseUsesExactFieldNames(t *testing.T) {
+	raw := strings.NewReplacer(
+		`"sessionId":`, `"sessionid":"other","returnurl":"https://other.test/","sessionId":`,
+		`"unresolvedCount":`, `"unresolvedcount":1,"unresolvedCount":`,
+	).Replace(string(sessionJSON()))
+	got, err := ParsePaymentSession([]byte(raw), origin)
+	if err != nil || got.SessionID != "ses_test" || got.ReturnURL != nil || got.ExceptionSummary.UnresolvedCount != 0 {
+		t.Fatalf("session fields changed: %v", err)
+	}
+	raw = strings.Replace(string(requestJSON()), `"tokenAddress":`, `"tokenaddress":"other","tokenAddress":`, 1)
+	request, err := ParsePaymentRequest([]byte(raw), origin)
+	if err != nil || request.Payment.TokenAddress != address {
+		t.Fatalf("token address changed: %v", err)
+	}
+}
+
+func TestInputRejectsExtensions(t *testing.T) {
+	credit, _ := creditMessages(t)
+	credit.Options[0].Credit.InitialPayment = &InitialPaymentTerms{Amount: "5"}
+	input := CheckoutInput{IPPVersion: 1, Mode: Credit, Options: credit.Options, ExpiresAt: credit.ExpiresAt}
+	raw := string(encoded(t, input))
+	if _, err := ParseCheckoutInput([]byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"ippVersion", "id", "symbol", "spender", "amount"} {
+		key := `"` + field + `":`
+		extra := strings.Replace(raw, key, `"extra":null,`+key, 1)
+		if _, err := ParseCheckoutInput([]byte(extra)); err == nil {
+			t.Errorf("accepted checkout extension next to %s", field)
+		}
+	}
+	credential := Credential{IPPVersion: 1, Type: "credential", Mode: Payment, Method: "invisi", SessionID: "ses_test", RequestID: "req_test", Proof: Proof{Type: "note", TransactionHash: hash, Commitment: hash}}
+	raw = string(encoded(t, credential))
+	if _, err := ParseCredential([]byte(raw), nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{`"ippVersion":`, `"commitment":`} {
+		extra := strings.Replace(raw, key, `"extra":null,`+key, 1)
+		if _, err := ParseCredential([]byte(extra), nil); err == nil {
+			t.Errorf("accepted credential extension next to %s", key)
 		}
 	}
 }
@@ -219,6 +344,10 @@ func TestCheckoutAndUnsafeURLs(t *testing.T) {
 	b, _ := json.Marshal(c)
 	if _, e = ParseCheckout(b); e != nil {
 		t.Fatal(e)
+	}
+	extended := strings.Replace(string(b), `"sessionUrl":`, `"extra":{},"sessionurl":"other","sessionUrl":`, 1)
+	if got, err := ParseCheckout([]byte(extended)); err != nil || *got != c {
+		t.Fatalf("checkout with extensions: %v", err)
 	}
 }
 

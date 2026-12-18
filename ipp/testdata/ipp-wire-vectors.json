@@ -71,7 +71,7 @@
     {
       "name": "unknown-session-field",
       "kind": "session",
-      "valid": false,
+      "valid": true,
       "json": "{\"ippVersion\":1,\"type\":\"payment_session\",\"mode\":\"payment\",\"sessionId\":\"ses_test\",\"status\":\"open\",\"merchant\":{\"name\":\"Example Store\"},\"description\":\"A report\",\"options\":[{\"id\":\"base_usdc\",\"method\":\"invisi\",\"network\":\"eip155:8453\",\"asset\":{\"address\":\"0x1111111111111111111111111111111111111111\",\"symbol\":\"USDC\",\"decimals\":6},\"amount\":\"10000000\"}],\"activeRequestId\":null,\"createdAt\":\"2026-11-17T08:00:00Z\",\"expiresAt\":\"2026-11-17T08:05:00Z\",\"links\":{\"confirm\":{\"href\":\"https://connect.invisipay.fi/custom/confirm\",\"method\":\"POST\"},\"request\":null},\"failureReason\":null,\"receipt\":null,\"evidenceStatus\":null,\"exceptionSummary\":{\"count\":0,\"unresolvedCount\":0},\"requestHash\":\"not-ipp\"}"
     },
     {
