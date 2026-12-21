@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.13
+
+IPP now ignores unknown response fields and exposes the optional `ipp.Merchant.LogoURL` field.
+
 ## 1.3.11
 
 Upgrade the complete eight-module cohort together: root SDK, primitives, protocol, prover, rpc, session, ipp and paymentrouter. Internal requirements and isolated module checks target `v1.3.11`; the private examples use the same cohort.
