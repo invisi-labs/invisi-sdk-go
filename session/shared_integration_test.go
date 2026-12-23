@@ -86,6 +86,12 @@ func sharedEmptyFixture(t testing.TB) (*WalletSession, *atomic.Int32) {
 	return s, &calls
 }
 func TestTrustedHistoryTargetAuthenticatesTheRequestedHeightOnce(t *testing.T) {
+	for _, mode := range []HistoryMode{ReceiptHistory, CompactHistory} {
+		t.Run(string(mode), func(t *testing.T) { checkTrustedHistoryTarget(t, mode) })
+	}
+}
+
+func checkTrustedHistoryTarget(t *testing.T, mode HistoryMode) {
 	for _, wrongNumber := range []bool{false, true} {
 		s, _, _ := testSession(t)
 		deployment := s.protocol.Deployment()
@@ -131,7 +137,7 @@ func TestTrustedHistoryTargetAuthenticatesTheRequestedHeightOnce(t *testing.T) {
 			t.Fatal(e)
 		}
 		s.options.Provider, s.rpc = provider, client.WithProvider(provider)
-		s.publicHistory, e = NewPublicHistory(PublicHistoryOptions{Protocol: s.protocol, Provider: provider, ProtocolRPC: s.rpc})
+		s.publicHistory, e = NewPublicHistory(PublicHistoryOptions{Mode: mode, Protocol: s.protocol, Provider: provider, ProtocolRPC: s.rpc})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -147,7 +153,12 @@ func TestTrustedHistoryTargetAuthenticatesTheRequestedHeightOnce(t *testing.T) {
 		if e != nil || target.Number != 9 {
 			t.Fatal(target, e)
 		}
-		if !reflect.DeepEqual(observed, []string{"latest", "0xa", "0x9", "latest"}) {
+		expected := []string{"latest", "0xa", "0x9", "latest"}
+		if mode == CompactHistory {
+			// The global index and the smaller caller-selected endpoint are authenticated separately.
+			expected = []string{"latest", "latest", "0xa", "0x9"}
+		}
+		if !reflect.DeepEqual(observed, expected) {
 			t.Fatal(observed)
 		}
 	}

@@ -306,3 +306,23 @@ func TestIndexedHeadUsesNumericHeaderWithoutFinalityProbes(t *testing.T) {
 		t.Fatal("accepted a stale indexed head")
 	}
 }
+
+func TestEventMembershipsEnforceIndexAndObservationBounds(t *testing.T) {
+	ctx := t.Context()
+	f := newMembershipBatchFixture(t)
+	if _, err := f.client.GetEventMemberships(ctx, f.scope, f.inputs, f.block, f.block.Number+1); err == nil || f.proofs.Load() != 0 {
+		t.Fatal("index behind covered page accepted", err)
+	}
+	older, err := f.client.GetEventsTarget(ctx, f.scope, 9)
+	if err != nil || older == nil {
+		t.Fatal("missing canonical observation", err)
+	}
+	if _, err := f.client.GetEventMemberships(ctx, f.scope, f.inputs, *older, 9); err == nil || f.proofs.Load() != 0 {
+		t.Fatal("accepted a root above the observer", err)
+	}
+	f.oldRoot.Store(true)
+	f.rootReorgAfterProof.Store(true)
+	if paths, err := f.client.GetEventMemberships(ctx, f.scope, f.inputs, f.block, 9); err == nil || len(paths) != 0 || f.proofs.Load() != 2 {
+		t.Fatal("published a compact path after its source root changed", err)
+	}
+}

@@ -97,7 +97,7 @@ func (o *Execution) SubmitViaBroadcaster(ctx context.Context, c *broadcaster.Cli
 		checkNetwork = o.Runtime.Protocol.CaptureSendNetwork(provider)
 	}
 	var walletGeneration uint64
-	if !retry && o.Runtime.SendGeneration != nil {
+	if o.Runtime.SendGeneration != nil {
 		var err error
 		walletGeneration, err = o.Runtime.SendGeneration(ctx, o)
 		if err != nil {
@@ -180,32 +180,39 @@ func (o *Execution) SubmitViaBroadcaster(ctx context.Context, c *broadcaster.Cli
 	if e = o.Persist(context.WithoutCancel(ctx), o.Status); e != nil {
 		return empty, e
 	}
-	if !retry {
-		var finish func() bool
-		if o.Runtime.ObserveSendWrites != nil {
-			finish = o.Runtime.ObserveSendWrites()
+	// An unacknowledged request is eligible for an exact retry only while
+	// this worker still owns the same wallet branch. Check again after the
+	// last journal write, without re-quoting or rebuilding the frozen packet.
+	var finish func() bool
+	if o.Runtime.ObserveSendWrites != nil {
+		finish = o.Runtime.ObserveSendWrites()
+	}
+	checkAuthority := func(ctx context.Context) error {
+		if o.Runtime.SendGeneration != nil {
+			generation, err := o.Runtime.SendGeneration(ctx, o)
+			if err != nil {
+				return err
+			}
+			if generation != walletGeneration {
+				return errors.New("wallet history changed after freezing broadcaster submission")
+			}
 		}
-		e = storewatch.Check(finish, func() error {
-			return policyGuard(ctx, func(ctx context.Context) error {
-				if o.Runtime.SendGeneration != nil {
-					generation, err := o.Runtime.SendGeneration(ctx, o)
-					if err != nil {
-						return err
-					}
-					if generation != walletGeneration {
-						return errors.New("wallet history changed after freezing broadcaster submission")
-					}
-				}
-
-				if managed && o.Plan.RetainedShieldAnchor && !o.currentShieldReceipt(ctx) {
-					return errors.New("Shield authority changed after freezing broadcaster submission")
-				}
-				return checkNetwork(ctx)
-			})
-		})
-		if e != nil {
-			return empty, e
+		if retry {
+			return ctx.Err()
 		}
+		if managed && o.Plan.RetainedShieldAnchor && !o.currentShieldReceipt(ctx) {
+			return errors.New("Shield authority changed after freezing broadcaster submission")
+		}
+		return checkNetwork(ctx)
+	}
+	e = storewatch.Check(finish, func() error {
+		if retry {
+			return checkAuthority(ctx)
+		}
+		return policyGuard(ctx, checkAuthority)
+	})
+	if e != nil {
+		return empty, e
 	}
 	o.PriorExternalized = true
 	result, sendErr := c.SubmitPrepared(ctx, *o.Plan.Broadcaster.Request)

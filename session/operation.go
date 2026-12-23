@@ -64,6 +64,9 @@ func (o *Operation) reconcileInternal(ctx context.Context, options ...ReconcileO
 		return transaction.Confirmation{}, errors.New("expected at most one reconciliation option")
 	}
 	if len(options) == 1 && options[0].TransactionHash != (common.Hash{}) {
+		if o.transactionHash != (common.Hash{}) && o.transactionHash != options[0].TransactionHash {
+			return transaction.Confirmation{}, errors.New("transaction hash differs from the tracked payment")
+		}
 		o.transactionHash = options[0].TransactionHash
 	}
 
@@ -148,7 +151,7 @@ func (o *Operation) reconcileInternal(ctx context.Context, options ...ReconcileO
 		}
 		for _, input := range o.plan.Inputs {
 			if note, ok := state.Notes[input.Commitment]; ok {
-				if note.ReservedBy != "" && note.ReservedBy != o.plan.ID {
+				if note.ReservedBy != "" && note.ReservedBy != o.plan.ID && !(record.ReconcileOnly && state.Operations[note.ReservedBy].ReconcileOnly) {
 					return errors.New("input reserved by another operation")
 				}
 				note.Spent = true
@@ -162,6 +165,9 @@ func (o *Operation) reconcileInternal(ctx context.Context, options ...ReconcileO
 		record.ResolvedAt = &block
 		state.Operations[o.plan.ID] = record
 		state.CheckedThrough = &block
+		if record.ReconcileOnly {
+			return restoreReservations(state)
+		}
 		return nil
 	})
 	if e != nil {
@@ -223,8 +229,11 @@ func (o *Operation) Abandon(ctx context.Context) error {
 }
 
 func (o *Operation) checkLease(ctx context.Context) error {
+	return o.checkWorker(ctx, false)
+}
 
-	state, e := o.session.options.Store.ReadSnapshot(ctx, o.session.scope)
+func (o *Operation) checkWorker(ctx context.Context, forSubmission bool) error {
+	state, e := o.session.fencedSnapshot(ctx)
 	if e != nil {
 		return e
 	}
@@ -234,6 +243,9 @@ func (o *Operation) checkLease(ctx context.Context) error {
 	record, ok := state.Operations[o.plan.ID]
 	if !ok || record.WorkerID != o.workerID {
 		return errors.New("operation worker was replaced; resume operation")
+	}
+	if forSubmission && (record.ReconcileOnly || record.TransactionHash != (common.Hash{})) {
+		return errors.New("payment requires reconciliation")
 	}
 	return nil
 }

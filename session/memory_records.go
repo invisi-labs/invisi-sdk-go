@@ -112,6 +112,7 @@ func (m *MemoryWalletStore) retainRecords(scope WalletScope, v *WalletState) ([]
 	if e := PrepareRecordMetadata(v); e != nil {
 		return nil, e
 	}
+	v.IndexJournalResults()
 	records, e := WalletRecords(*v)
 	if e != nil {
 		return nil, e
@@ -138,7 +139,7 @@ func (m *MemoryWalletStore) retainRecords(scope WalletScope, v *WalletState) ([]
 	ClearWalletRecords(v)
 	v.Records.Active = map[string]RecordManifestEntry{}
 	for _, r := range records {
-		if IsTerminalRecord(r, v.Scan.CreditReplayTarget != 0) {
+		if IsTerminalRecord(r, v.PinCreditParents()) {
 			counts[r.Kind]++
 			r.Archived = counts[r.Kind] > m.recentRecords
 		}

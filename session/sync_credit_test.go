@@ -152,10 +152,25 @@ func (p creditDrawSyncProvider) CallContract(ctx context.Context, msg ethereum.C
 	return p.sessionProvider.CallContract(ctx, msg, height)
 }
 func TestRefreshKeepsAuthenticatedChildPayloadAndDropsUnknownRecoveredPayload(t *testing.T) {
+	testCreditRefresh(t, ReceiptHistory, false)
+}
+
+func TestCompactCreditRefreshAndLateParentRecovery(t *testing.T) {
+	testCreditRefresh(t, CompactHistory, false)
+}
+
+func TestCompactCreditConsumptionBeforeIndexedTransition(t *testing.T) {
+	testCreditRefresh(t, CompactHistory, true)
+}
+
+func testCreditRefresh(t *testing.T, mode HistoryMode, earlyConsumption bool) {
 	for _, corrupt := range []bool{false, true} {
 		t.Run(fmt.Sprint("corrupt=", corrupt), func(t *testing.T) {
 			ctx := context.Background()
 			session, token, _ := testSession(t, 2678401)
+			if earlyConsumption {
+				session.options.Store = NewMemoryWalletStore(MemoryWalletStoreOptions{RecentRecords: 0})
+			}
 			base := session.options.Provider.(sessionProvider)
 			dep := session.protocol.Deployment()
 			block := protocolrpc.CanonicalBlock{Number: 10, Hash: base.head.Hash(), ParentHash: base.head.ParentHash, Timestamp: base.head.Time}
@@ -178,8 +193,16 @@ func TestRefreshKeepsAuthenticatedChildPayloadAndDropsUnknownRecoveredPayload(t 
 				t.Fatal(e)
 			}
 			if e = session.options.Store.Update(ctx, session.scope, func(wallet *WalletState) error {
+				var prior *protocolrpc.CanonicalBlock
+				if earlyConsumption {
+					b := compactCheckpoint(session, 9)
+					prior = &b
+					wallet.Scan = PrivateScanState{Compact: true, IndexedHead: prior, Coverage: []CoverageRange{{1, *prior}}}
+					wallet.ObservedThrough = prior
+					wallet.DiscoveryThrough = prior
+				}
 				for _, role := range []credit.Role{credit.Owner, credit.Spender} {
-					wallet.PostpaidCredit.Grants[creditsession.GrantKey(common.Hash(oldLeaf.Bytes()), role)] = creditsession.StoredState{GrantStatus: 1, Delivery: parent, Commitment: common.Hash(oldLeaf.Bytes()), Nullifier: common.Hash(oldNF.Bytes()), TreeID: 1, Role: role}
+					wallet.PostpaidCredit.Grants[creditsession.GrantKey(common.Hash(oldLeaf.Bytes()), role)] = creditsession.StoredState{SourceBlock: prior, GrantStatusBlock: prior, GrantStatus: 1, Delivery: parent, Commitment: common.Hash(oldLeaf.Bytes()), Nullifier: common.Hash(oldNF.Bytes()), TreeID: 1, Role: role}
 				}
 				return nil
 			}); e != nil {
@@ -236,6 +259,15 @@ func TestRefreshKeepsAuthenticatedChildPayloadAndDropsUnknownRecoveredPayload(t 
 			event := pack("CreditDraw", 3, []any{token, big.NewInt(2), params.NoteCommitment}, uint32(1), params.TotalAmount, params.Deadline, params.FeeRecipient, params.FeeAmount, deliveries[2])
 			receipt := &types.Receipt{TxHash: tx, Status: types.ReceiptStatusSuccessful, BlockNumber: big.NewInt(10), BlockHash: block.Hash, Logs: []*types.Log{insertion, transition, event}}
 			provider := creditDrawSyncProvider{receiptProvider{base, receipt}, nf}
+			var compact protocolrpc.EventsPage
+			if mode == CompactHistory {
+				compact = compactFixture(t, block, receipt)
+				compact.Direction = "backward"
+				if earlyConsumption {
+					compact.Direction = "forward"
+				}
+				provider.receipt = nil
+			}
 			siblings := make([]common.Hash, 16)
 			siblings[0] = note
 			root := draw.StateCommitment
@@ -257,7 +289,15 @@ func TestRefreshKeepsAuthenticatedChildPayloadAndDropsUnknownRecoveredPayload(t 
 				switch request.Method {
 				case "invisi_getStatus":
 					result = map[string]any{"apiVersion": "v1", "protocolVersion": "1", "deployment": dep, "indexedHead": block}
+				case "invisi_getEvents":
+					if mode != CompactHistory {
+						t.Error("unexpected compact lookup")
+					}
+					result = compact
 				case "invisi_getNoteUpdates":
+					if mode == CompactHistory {
+						t.Error("unexpected legacy lookup")
+					}
 					result = map[string]any{"blockHash": block.Hash, "notes": []any{}}
 				case "invisi_getCreditTransitions":
 					result = []any{map[string]any{"block": block, "name": "CreditStateTransition", "transactionHash": tx, "logIndex": 2, "data": map[string]any{}}}
@@ -297,11 +337,24 @@ func TestRefreshKeepsAuthenticatedChildPayloadAndDropsUnknownRecoveredPayload(t 
 			}
 			session.rpc = client.WithProvider(provider)
 			session.options.Provider = provider
-			beforePending, _ := session.options.Store.ReadSnapshot(ctx, session.scope)
-			session.publicHistory, e = NewPublicHistory(PublicHistoryOptions{Protocol: session.protocol, Provider: provider, ProtocolRPC: session.rpc})
+
+			session.publicHistory, e = NewPublicHistory(PublicHistoryOptions{Mode: mode, Protocol: session.protocol, Provider: provider, ProtocolRPC: session.rpc})
 			if e != nil {
 				t.Fatal(e)
 			}
+			if earlyConsumption {
+				if e = session.RefreshStateWithOptions(ctx, StateRefreshOptions{InventoryOnly: true}); e != nil {
+					t.Fatal(e)
+				}
+			}
+			beforePending, e := session.options.Store.ReadSnapshot(ctx, session.scope)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if earlyConsumption && len(beforePending.PostpaidCredit.Grants) != 2 {
+				t.Fatal("spent Credit parents archived before discovery reached the spend")
+			}
+
 			pending, e := session.Refresh(ctx, RefreshOptions{FromBlock: 10})
 			if e != nil {
 				t.Fatal(e)
@@ -331,7 +384,7 @@ func TestRefreshKeepsAuthenticatedChildPayloadAndDropsUnknownRecoveredPayload(t 
 			if result.AddedNotes != 0 || result.AddedCredits != 2 {
 				t.Fatal(result)
 			}
-			wallet, e := session.options.Store.ReadSnapshot(ctx, session.scope)
+			wallet, e := session.fullHistorySnapshot(ctx)
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -349,6 +402,23 @@ func TestRefreshKeepsAuthenticatedChildPayloadAndDropsUnknownRecoveredPayload(t 
 				if !wallet.PostpaidCredit.Grants[creditsession.GrantKey(common.Hash(oldLeaf.Bytes()), role)].Consumed {
 					t.Fatal("parent consumption lost")
 				}
+			}
+
+			if earlyConsumption {
+				status := compactStatus(t, session)
+				if !status.IsSynced || status.CreditRecoveryPending {
+					t.Fatal("successor recovery still pending", status)
+				}
+				active, err := session.options.Store.ReadSnapshot(ctx, session.scope)
+				if err != nil || len(active.PostpaidCredit.Grants) != 2 || active.Records.Counts["credits"] != 4 {
+					t.Fatal("completed replay did not archive spent parents", err)
+				}
+				return
+			}
+			if mode == CompactHistory && !corrupt {
+				t.Run("delayed-credit-reservation", func(t *testing.T) {
+					testDelayedCreditReservation(t, session, child.State, leaf, block.Number)
+				})
 			}
 
 			// Simulate a previously unresolved historical parent being delivered
@@ -423,5 +493,42 @@ func TestDirectResetFencesExternalizedCreditJournalOnReorg(t *testing.T) {
 	journal := state.PostpaidCredit.Operations["exposed"]
 	if journal.Status != "reorged" || journal.WorkerID != "" || !journal.Externalized || !bytes.Equal(journal.Calldata, []byte{1, 2, 3}) {
 		t.Fatalf("direct reset released or hid exposed Credit journal: %+v", journal)
+	}
+}
+
+// Both owner and spender records may first appear after a journal was restored.
+func testDelayedCreditReservation(t *testing.T, session *WalletSession, input credit.State, leaf common.Hash, from uint64) {
+	t.Helper()
+	ctx := t.Context()
+	s := *session
+	s.options.Store = NewMemoryWalletStore()
+	if err := s.options.Store.Update(ctx, s.scope, func(v *WalletState) error {
+		v.PostpaidCredit.Operations["pending"] = creditsession.Journal{ID: "pending", Externalized: true, Status: "reorged", Intent: credit.Intent{Inputs: []credit.LocatedState{{State: input}}}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	locked := testDeliveryDecryptor(&s)
+	locked.Credit = func(context.Context, []byte, credit.DeliveryContext, credit.Role) ([]byte, error) {
+		return nil, wallet.ErrAuthenticationFailed
+	}
+	if _, err := s.ScanHistory(ctx, locked, ScanOptions{Offline: true, FromBlock: &from}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := s.options.Store.ReadSnapshot(ctx, s.scope)
+	if err != nil || len(pending.Scan.Unresolved) == 0 || len(pending.PostpaidCredit.Grants) != 0 {
+		t.Fatal("missing unresolved credit delivery", err)
+	}
+	if _, err := s.RetryUnresolved(ctx, testDeliveryDecryptor(&s)); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := s.options.Store.ReadSnapshot(ctx, s.scope)
+	if err != nil || recovered.Scan.CreditReplayTarget != from {
+		t.Fatal("retry lost credit replay obligation", err)
+	}
+	for _, role := range []credit.Role{credit.Owner, credit.Spender} {
+		if recovered.PostpaidCredit.Grants[creditsession.GrantKey(leaf, role)].ReservedBy != "pending" {
+			t.Fatal("retry released an in-flight Credit input")
+		}
 	}
 }

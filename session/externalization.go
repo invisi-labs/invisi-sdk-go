@@ -25,7 +25,7 @@ func (s *WalletSession) externalize(ctx context.Context, e *transaction.Executio
 	first := false
 	err = s.options.Store.Update(ctx, s.scope, func(state *WalletState) error {
 		r, ok := state.Operations[e.Plan.ID]
-		if !ok || r.WorkerID != e.WorkerID || state.Invalidated {
+		if !ok || r.WorkerID != e.WorkerID || r.ReconcileOnly || state.Invalidated {
 			return errors.New("stale operation worker")
 		}
 		first = !r.Externalized

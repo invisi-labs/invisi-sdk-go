@@ -32,16 +32,31 @@ func (s *WalletSession) RetryUnresolved(ctx context.Context, d wallet.DeliveryDe
 		return 0, errors.New("wallet requires reset scan")
 	}
 	resolved := 0
-	for id, u := range state.Scan.Unresolved {
-		before, e := s.options.Store.ReadSnapshot(ctx, s.scope)
+	for id := range state.Scan.Unresolved {
+		before, e := s.fencedSnapshot(ctx)
 		if e != nil {
 			return resolved, e
+		}
+		if before.Invalidated || before.Scan.ResetRevision != state.Scan.ResetRevision || before.Scan.Generation != state.Scan.Generation {
+			return resolved, errors.New("wallet changed during delivery retry")
+		}
+		u, ok := before.Scan.Unresolved[id]
+		if !ok {
+			continue
 		}
 		next, e := CloneState(before)
 		if e != nil {
 			return resolved, e
 		}
+		var head *protocolrpc.CanonicalBlock
 		if !offline {
+			head, e = s.historyHead(ctx)
+			if e != nil {
+				return resolved, e
+			}
+			if head.Number < u.Anchor.Number {
+				return resolved, errors.New("retry anchor ahead of chain head")
+			}
 			if e = s.canonical(ctx, u.Anchor); e != nil {
 				return resolved, e
 			}
@@ -53,13 +68,16 @@ func (s *WalletSession) RetryUnresolved(ctx context.Context, d wallet.DeliveryDe
 				return nil, wallet.ErrNotRecipient
 			}
 			value, e := base(m, p)
+			if e == nil && offline && !u.Transaction.PositionValidated {
+				return nil, ErrOnlineMembershipRequired
+			}
 			if errors.Is(e, wallet.ErrAuthenticationFailed) {
 				stillUnresolved = true
 				return nil, wallet.ErrNotRecipient
 			}
 			return value, e
 		}
-		ns, cs, _, e := s.readPublicTransaction(ctx, u.Transaction, u.Anchor, resolver)
+		ns, cs, _, e := s.readPublicTransaction(ctx, u.Transaction, u.Anchor, head, resolver)
 		if e != nil {
 			return resolved, e
 		}
@@ -75,21 +93,12 @@ func (s *WalletSession) RetryUnresolved(ctx context.Context, d wallet.DeliveryDe
 			k := creditsession.GrantKey(c.Commitment, c.Role)
 			old := next.PostpaidCredit.Grants[k]
 			c.ReservedBy = old.ReservedBy
+			c = c.MergeGrantStatusFrom(next.PostpaidCredit.Grants)
+			c.Consumed = c.Consumed || old.Consumed
 			next.PostpaidCredit.Grants[k] = c
 		}
 		if !offline {
-			head, err := s.options.Provider.HeaderByNumber(ctx, nil)
-			if err != nil {
-				return resolved, err
-			}
-			if head == nil || head.Number == nil || !head.Number.IsUint64() {
-				return resolved, errors.New("invalid chain head")
-			}
-			block := protocolrpc.CanonicalBlock{Number: head.Number.Uint64(), Hash: head.Hash(), ParentHash: head.ParentHash, Timestamp: head.Time}
-			if block.Number < u.Anchor.Number {
-				return resolved, errors.New("retry anchor ahead of chain head")
-			}
-			if e = s.checkKnownState(ctx, &next, block); e != nil {
+			if e = s.checkKnownState(ctx, &next, *head); e != nil {
 				return resolved, e
 			}
 			// 验证解密来源与状态查询仍属于同一规范链。
@@ -97,13 +106,18 @@ func (s *WalletSession) RetryUnresolved(ctx context.Context, d wallet.DeliveryDe
 				return resolved, e
 			}
 		}
+		if e = restorePaymentReservations(&next); e != nil {
+			return resolved, e
+		}
 		delete(next.Scan.Unresolved, id)
 		if u.Method == wallet.DecryptCredit && len(cs) > 0 {
 			target := u.Anchor.Number
-			if next.Scan.IndexedHead != nil && next.Scan.IndexedHead.Number > target {
+			if next.Scan.Compact {
+				target = compactReplayThrough(&next.Scan, target)
+			} else if next.Scan.IndexedHead != nil && next.Scan.IndexedHead.Number > target {
 				target = next.Scan.IndexedHead.Number
 			}
-			scheduleCreditReplay(&next.Scan, u.Transaction.Receipt.BlockNumber.Uint64(), target)
+			scheduleCreditReplay(&next.Scan, u.Transaction.block().Number, target)
 		}
 		if e = s.commitPrivateBatch(ctx, next.Scan.Generation, before.Revision, next); e != nil {
 			return resolved, e

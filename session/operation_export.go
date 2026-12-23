@@ -14,7 +14,7 @@ import (
 func (o *Operation) ExportTransaction(ctx context.Context) (sdk.TransactionCall, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if err := o.checkLease(ctx); err != nil {
+	if err := o.checkWorker(ctx, true); err != nil {
 		return sdk.TransactionCall{}, err
 	}
 	if o.status != "ready" || o.plan.Target == "noir-recursive" || len(o.data) == 0 {
@@ -52,6 +52,9 @@ func (o *Operation) TrackTransaction(ctx context.Context, hash common.Hash) (*Op
 		if next.status != "ready" && next.status != "submitted" && next.status != "uncertain" {
 			return errors.New("ready or uncertain operation required")
 		}
+		if next.transactionHash != (common.Hash{}) && next.transactionHash != hash {
+			return errors.New("transaction hash differs from the tracked payment")
+		}
 		next.transactionHash = hash
 		next.status = "uncertain"
 		return next.persist(ctx, next.status)
@@ -62,7 +65,7 @@ func (o *Operation) TrackTransaction(ctx context.Context, hash common.Hash) (*Op
 func (o *Operation) ValidateSubmission(ctx context.Context) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if e := o.checkLease(ctx); e != nil {
+	if e := o.checkWorker(ctx, true); e != nil {
 		return e
 	}
 	return o.validateExport(ctx)

@@ -148,6 +148,18 @@ func (o *Operation) Reconcile(ctx context.Context, reconciler Reconciler) error 
 	if outcome.BlockHash == (common.Hash{}) || outcome.TransactionHash == (common.Hash{}) || record.TransactionHash != (common.Hash{}) && outcome.TransactionHash != record.TransactionHash || !bytes.Equal(outcome.Calldata, record.Calldata) {
 		return fmt.Errorf("Credit receipt does not match journal")
 	}
+	// ReservedBy only displays one of potentially several restored claims.
+	// A successful receipt consumes the actual journal inputs for both roles.
+	spent := make(map[common.Hash]bool)
+	if outcome.Success {
+		for _, input := range record.Intent.Inputs {
+			commitment, err := input.State.Commitment()
+			if err != nil {
+				return err
+			}
+			spent[common.Hash(commitment.Bytes())] = true
+		}
+	}
 	for _, successor := range outcome.Successors {
 		if err := validateStored(successor); err != nil {
 			return err
@@ -162,11 +174,10 @@ func (o *Operation) Reconcile(ctx context.Context, reconciler Reconciler) error 
 			return fmt.Errorf("Credit journal changed during reconciliation")
 		}
 		for k, grant := range state.Grants {
-			if grant.ReservedBy != o.id {
-				continue
+			if grant.ReservedBy == o.id {
+				grant.ReservedBy = ""
 			}
-			grant.ReservedBy = ""
-			if outcome.Success {
+			if spent[grant.Commitment] {
 				grant.Consumed = true
 			}
 			state.Grants[k] = grant
@@ -174,6 +185,7 @@ func (o *Operation) Reconcile(ctx context.Context, reconciler Reconciler) error 
 		if outcome.Success {
 			for _, successor := range outcome.Successors {
 				successor.ReservedBy = ""
+				successor.SourceBlock = &protocolrpc.CanonicalBlock{Number: outcome.BlockNumber, Hash: outcome.BlockHash}
 				if successor.GrantStatusBlock == nil && successor.GrantStatus != 2 {
 					block := protocolrpc.CanonicalBlock{Number: outcome.BlockNumber, Hash: outcome.BlockHash}
 					_ = successor.SetGrantStatus(1, &block)
@@ -197,6 +209,7 @@ func (o *Operation) Reconcile(ctx context.Context, reconciler Reconciler) error 
 			}
 		}
 		current.TransactionHash = outcome.TransactionHash
+		current.ResolvedAt = &protocolrpc.CanonicalBlock{Number: outcome.BlockNumber, Hash: outcome.BlockHash}
 		if outcome.Success {
 			current.Status = "confirmed"
 		} else {

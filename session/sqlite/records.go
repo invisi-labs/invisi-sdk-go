@@ -74,6 +74,7 @@ func (s *WalletStore) writeRecords(ctx context.Context, tx *sql.Tx, scope sessio
 	if e := session.PrepareRecordMetadata(v); e != nil {
 		return e
 	}
+	v.IndexJournalResults()
 	records, e := session.WalletRecords(*v)
 	if e != nil {
 		return e
@@ -116,7 +117,7 @@ func (s *WalletStore) writeRecords(ctx context.Context, tx *sql.Tx, scope sessio
 	session.ClearWalletRecords(&active)
 	for _, r := range records {
 		locator := session.RecordLocator(v.Records.IndexSecret, r.Kind, r.Key)
-		terminal := session.IsTerminalRecord(r, v.Scan.CreditReplayTarget != 0)
+		terminal := session.IsTerminalRecord(r, v.PinCreditParents())
 		if terminal {
 			recent[r.Kind]++
 			r.Archived = recent[r.Kind] > s.recentRecords
@@ -130,7 +131,6 @@ func (s *WalletStore) writeRecords(ctx context.Context, tx *sql.Tx, scope sessio
 		if old, ok := old[locator]; ok {
 			old.Sequence = r.Sequence
 			old.Archived = r.Archived
-			old.Generation = r.Generation
 			b, _ := json.Marshal(old)
 			unchanged = bytes.Equal(b, raw) && existing && !r.Archived
 		}
@@ -164,6 +164,37 @@ func (s *WalletStore) writeRecords(ctx context.Context, tx *sql.Tx, scope sessio
 				return e
 			}
 			v.Records.Counts[m.Kind]--
+		}
+	}
+	// A compact rewind stages archived and active outputs together. Remove
+	// archived orphan rows in the same transaction as the replacement inventory.
+	if v.Scan.RewindRevision == v.Revision {
+		rows, err := tx.QueryContext(ctx, "SELECT locator,kind FROM invisi_wallet_records WHERE scope_key=? AND archived=1 AND kind IN ('notes','credits')", scope.Key())
+		if err != nil {
+			return err
+		}
+		orphan := map[string]string{}
+		for rows.Next() {
+			var locator, kind string
+			if err = rows.Scan(&locator, &kind); err != nil {
+				rows.Close()
+				return err
+			}
+			if !present[locator] {
+				orphan[locator] = kind
+			}
+		}
+		if err = rows.Close(); err != nil {
+			return err
+		}
+		if err = rows.Err(); err != nil {
+			return err
+		}
+		for locator, kind := range orphan {
+			if _, err = tx.ExecContext(ctx, "DELETE FROM invisi_wallet_records WHERE scope_key=? AND locator=?", scope.Key(), locator); err != nil {
+				return err
+			}
+			v.Records.Counts[kind]--
 		}
 	}
 	active.Records = v.Records

@@ -2,6 +2,13 @@ package session
 
 import "github.com/ethereum/go-ethereum/common"
 
+func compactReplayThrough(state *PrivateScanState, through uint64) uint64 {
+	if latest := highestCoverage(state.Coverage); latest != nil {
+		return max(through, latest.Number)
+	}
+	return through
+}
+
 // scheduleCreditReplay merges dirty ranges instead of discarding an interrupted
 // replay checkpoint whenever discovery sees another Credit event. Its caller
 // commits the obligation atomically with the newly authenticated private state.

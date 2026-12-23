@@ -448,6 +448,9 @@ func (o *Operation) checkPreparation(ctx context.Context, live bool) error {
 	if !ok || record.WorkerID != o.worker {
 		return fmt.Errorf("Credit operation lease changed")
 	}
+	if record.ReconcileOnly {
+		return fmt.Errorf("Credit payment requires reconciliation after compact reorg")
+	}
 	if record.SubmissionRefusal != "" {
 		return &broadcaster.SubmissionRefusedError{Code: map[string]int{"CREDIT_PERIOD_CHANGED": -32024, "INSUFFICIENT_EXECUTION_SLACK": -32025, "CREDIT_PERIOD_ENDING": -32026}[record.SubmissionRefusal], Reason: record.SubmissionRefusal}
 	}
@@ -495,6 +498,9 @@ func (o *Operation) validateSubmission(ctx context.Context) error {
 		return err
 	}
 	record := state.Operations[o.id]
+	if record.ReconcileOnly {
+		return fmt.Errorf("Credit payment requires reconciliation after compact reorg")
+	}
 	if record.Externalized {
 		return nil
 	}

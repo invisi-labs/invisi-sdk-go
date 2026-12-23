@@ -83,17 +83,33 @@ func (o *Operation) submitViaBroadcaster(ctx context.Context, client *broadcaste
 			}
 			return o.finishTerminalBroadcaster(ctx, status)
 		}
+		if record.ReconcileOnly || record.TransactionHash != (common.Hash{}) {
+			return broadcaster.Status{}, errors.New("Credit payment requires reconciliation")
+		}
 		request := record.BroadcasterRequest
 		if request == nil {
-			quote, e := o.prepared.ExportBroadcasterQuote()
-			if e != nil {
-				return broadcaster.Status{}, e
+			return broadcaster.Status{}, errors.New("frozen Credit broadcaster request unavailable")
+		}
+		// The composed store fences both the public cache and the private
+		// journal. Re-read them immediately before replaying the frozen request.
+		err = storewatch.Check(storewatch.ObserveStore(o.session.store, ""), func() error {
+			latest, err := o.session.store.ReadSnapshot(ctx)
+			if err != nil {
+				return err
 			}
-			value, e := client.PrepareSubmission(record.Calldata, quote, nil, nil)
-			if e != nil {
-				return broadcaster.Status{}, e
+			r, ok := latest.Operations[o.id]
+			if !ok || r.WorkerID != o.worker || !r.Externalized || r.ReconcileOnly || r.Status != record.Status || r.BroadcasterRequestID != "" || r.TransactionHash != record.TransactionHash || r.TerminalAcknowledgement != nil {
+				return errors.New("Credit submission authority changed before retry")
 			}
-			request = &value
+			if composed, ok := o.session.store.(interface {
+				CheckCompactRetry(context.Context, string) error
+			}); ok {
+				return composed.CheckCompactRetry(ctx, o.id)
+			}
+			return ctx.Err()
+		})
+		if err != nil {
+			return broadcaster.Status{}, err
 		}
 		status, e := client.SubmitPrepared(ctx, *request)
 		if e != nil {

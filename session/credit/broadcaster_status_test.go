@@ -329,3 +329,71 @@ func TestTerminalCreditStatusWithHashNeverReleasesReservation(t *testing.T) {
 		t.Fatal("hashed terminal status released before canonical reconciliation")
 	}
 }
+
+func TestCreditCompactRewindAllowsStatusButNeverResendsLostAck(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	managed, err := New(Options{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, grant := testPlan(t)
+	if err = managed.Track(ctx, grant); err != nil {
+		t.Fatal(err)
+	}
+	op, err := managed.Prepare(ctx, "original", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     uint64
+			Method string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Method != "broadcaster_getTransactionStatus" {
+			t.Errorf("unexpected request %s %v", req.Method, err)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": broadcaster.Status{ID: "original", State: "uncertain"}})
+	}))
+	defer server.Close()
+	client, err := broadcaster.NewClient(broadcaster.Configuration{Endpoint: server.URL, QuoteSigner: common.HexToAddress("0x11"), FeeRecipient: common.HexToAddress("0x22")}, broadcaster.Options{HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"", "original"} {
+		if err = store.Update(ctx, func(s *State) error {
+			r := s.Operations[op.id]
+			r.Externalized, r.ReconcileOnly = true, true
+			r.Status = "reorged"
+			r.BroadcasterRequestID = id
+			r.BroadcasterRequest = &broadcaster.Submission{Data: "0x010203", Signature: "frozen-signature", Quote: broadcaster.Quote{Execution: "direct", Deadline: "1"}}
+			r.Intent.Broadcaster = &credit.BroadcasterBinding{Configuration: client.Configuration(), Quote: broadcaster.SignedQuote{Quote: broadcaster.Quote{Execution: "direct"}}}
+			s.Operations[op.id] = r
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err = op.ValidateSubmission(ctx); err == nil {
+			t.Fatal("unexpected permission to submit")
+		}
+		if status, err := client.Submit(ctx, op); (id == "") != (err != nil) || id != "" && status.ID != id {
+			t.Fatal("recovery must only read a known submission", id, status, err)
+		}
+	}
+	// A hash is independently sufficient to require reconciliation, even
+	// when no broadcaster ID was received and the branch did not change.
+	if err = store.Update(ctx, func(s *State) error {
+		r := s.Operations[op.id]
+		r.Status = "uncertain"
+		r.ReconcileOnly = false
+		r.BroadcasterRequestID = ""
+		r.TransactionHash = common.Hash{42}
+		s.Operations[op.id] = r
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.Submit(ctx, op); err == nil {
+		t.Fatal("known Credit transaction was resubmitted")
+	}
+}

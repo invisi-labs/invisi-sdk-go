@@ -75,6 +75,9 @@ func (o *Operation) reconcileSpendState(ctx context.Context) (transaction.Confir
 		record.Status = status
 		record.TransactionHash = o.transactionHash
 		state.Operations[o.plan.ID] = record
+		if record.ReconcileOnly && (expired || impossible) {
+			return restoreReservations(state)
+		}
 		return nil
 	})
 	if err != nil {

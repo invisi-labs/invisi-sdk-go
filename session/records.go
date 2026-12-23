@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/ethereum/go-ethereum/common"
+	protocolrpc "github.com/invisi-labs/invisi-sdk-go/rpc"
 	creditsession "github.com/invisi-labs/invisi-sdk-go/session/credit"
 	"sort"
 )
@@ -156,6 +158,68 @@ func ClearWalletRecords(v *WalletState) {
 	v.PostpaidCredit.Operations = map[string]creditsession.Journal{}
 	v.Scan.Unresolved = map[string]UnresolvedDelivery{}
 }
+
+// PinCreditParents keeps spent parents available to chronological replay
+// when native consumption is visible before discovery reaches that height.
+// A high indexed target or a later disjoint interval is not coverage.
+func (v WalletState) PinCreditParents() bool {
+	return v.Scan.CreditReplayTarget != 0 || v.CheckedThrough != nil && (v.DiscoveryThrough == nil || v.DiscoveryThrough.Number < v.CheckedThrough.Number)
+}
+
+func (v WalletState) hasArchivedJournals() bool {
+	// The manifest describes the previous committed inventory. New local
+	// journals may already be present in the maps during a store update.
+	var active uint64
+	for _, item := range v.Records.Active {
+		if item.Kind == "operations" || item.Kind == "credit-operations" {
+			active++
+		}
+	}
+	return v.Records.Counts["operations"]+v.Records.Counts["credit-operations"] > active
+}
+
+// IndexJournalResults must run before a record store archives terminal
+// operations. Rewinds stage all journals, so their replacement index is
+// complete. Other writes may prune only at the wallet's own finality.
+func (v *WalletState) IndexJournalResults() {
+	rewinding := v.Revision != 0 && v.Scan.RewindRevision == v.Revision
+	if !rewinding && v.ReversibleResults == nil && v.hasArchivedJournals() {
+		// A legacy archive needs a revision-checked read before it can be
+		// marked complete. Keep the marker across unrelated writes.
+		return
+	}
+	seen := make(map[blockIdentity]bool)
+	results := make([]protocolrpc.CanonicalBlock, 0, len(v.ReversibleResults))
+	add := func(b *protocolrpc.CanonicalBlock) {
+		if b == nil || retainedAt(v.Scan.VerifiedFinalizedHead, b) {
+			return
+		}
+		k := blockIdentity{b.Number, b.Hash}
+		if !seen[k] {
+			results = append(results, protocolrpc.CanonicalBlock{Number: b.Number, Hash: b.Hash})
+			seen[k] = true
+		}
+	}
+	if !rewinding {
+		for i := range v.ReversibleResults {
+			add(&v.ReversibleResults[i])
+		}
+	}
+	for _, op := range v.Operations {
+		add(op.ResolvedAt)
+	}
+	for _, op := range v.PostpaidCredit.Operations {
+		add(op.ResolvedAt)
+	}
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Number == results[j].Number {
+			return bytes.Compare(results[i].Hash[:], results[j].Hash[:]) < 0
+		}
+		return results[i].Number < results[j].Number
+	})
+	v.ReversibleResults = results
+}
+
 func IsTerminalRecord(r WalletRecord, pinCredits bool) bool {
 	switch r.Kind {
 	case "notes":

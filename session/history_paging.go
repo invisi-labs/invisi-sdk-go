@@ -151,7 +151,7 @@ func (s *WalletSession) fenceHistoryState(ctx context.Context, state WalletState
 	if err != nil {
 		return state, err
 	}
-	if public.Generation != state.Scan.Generation {
+	if !s.publicHistory.acceptsScan(state.Scan, public) {
 		state.Invalidated = true
 	}
 	return state, nil

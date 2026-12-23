@@ -29,9 +29,14 @@ type OperationRecord struct {
 	Proof            json.RawMessage
 	WorkerID         string
 	Externalized     bool
+	ReconcileOnly    bool `json:",omitempty"`
 }
 
 type WalletState struct {
+	// ReversibleResults indexes journal outcomes above the wallet's own
+	// finalized checkpoint, including outcomes in cold storage. A nil slice
+	// denotes a legacy snapshot whose archives have not been indexed yet.
+	ReversibleResults   []protocolrpc.CanonicalBlock
 	PreparationSnapshot *transaction.PreparationSnapshot `json:",omitempty"`
 	Scan                PrivateScanState
 	Records             RecordMetadata
@@ -143,6 +148,20 @@ func (m *MemoryWalletStore) Update(ctx context.Context, scope WalletScope, updat
 		if existing == nil {
 			existing = map[string]WalletRecord{}
 		}
+		// A compact rewind stages all retained records before the atomic write.
+		// Also drop orphaned outputs which had already fallen out of the active set.
+		if saved.Scan.RewindRevision == saved.Revision {
+			keep := make(map[string]bool, len(archive))
+			for _, r := range archive {
+				keep[RecordLocator(saved.Records.IndexSecret, r.Kind, r.Key)] = true
+			}
+			for locator, r := range existing {
+				if _, active := saved.Records.Active[locator]; !active && !keep[locator] && (r.Kind == "notes" || r.Kind == "credits") {
+					delete(existing, locator)
+					saved.Records.Counts[r.Kind]--
+				}
+			}
+		}
 		for locator := range saved.Records.Active {
 			delete(existing, locator)
 		}
@@ -229,26 +248,96 @@ func (c *EncryptedWalletCodec) Open(scope WalletScope, data []byte) (WalletState
 	return normalizeWalletVersion(state)
 }
 
-// restoreReservations preserves pending spends when rebuilding the local inventory.
-func restoreReservations(state *WalletState) error {
-	for id, record := range state.Operations {
-		if record.Status == "confirmed" || record.Status == "expired" || (record.Status == "cancelled" && record.ResolvedAt != nil) || (record.Status == "failed" && (!record.Externalized || record.ResolvedAt != nil)) {
+// Several operations can regain a claim to the same input after a fork.
+// ReservedBy is a single display owner. All unresolved operations remain in
+// the journal and a later resolution recomputes the remaining claims.
+type inputClaim struct {
+	id                          string
+	inputs                      []common.Hash
+	reconcileOnly, externalized bool
+}
+
+func reservationOwners(claims []inputClaim) (map[common.Hash]string, map[string]bool, error) {
+	owners := map[common.Hash]string{}
+	abandoned := map[string]bool{}
+	// Process all affected external payments before considering local work.
+	// The order in which a store returns journals must not affect ownership.
+	for _, c := range claims {
+		if !c.reconcileOnly {
 			continue
 		}
-		var plan transaction.Plan
-		if err := json.Unmarshal(record.Plan, &plan); err != nil {
-			return err
-		}
-		for _, input := range plan.Inputs {
-			if note, ok := state.Notes[input.Commitment]; ok && !note.Spent {
-				if note.ReservedBy != "" && note.ReservedBy != id {
-					return errors.New("conflicting persisted note reservations")
-				}
-				note.ReservedBy = id
-				state.Notes[input.Commitment] = note
+		for _, h := range c.inputs {
+			if prior := owners[h]; prior == "" || c.id < prior {
+				owners[h] = c.id
 			}
 		}
+	}
+	for _, c := range claims {
+		if c.externalized || c.reconcileOnly {
+			continue
+		}
+		for _, h := range c.inputs {
+			if owners[h] != "" {
+				abandoned[c.id] = true
+				break
+			}
+		}
+	}
+	for _, c := range claims {
+		if c.reconcileOnly || abandoned[c.id] {
+			continue
+		}
+		for _, h := range c.inputs {
+			if prior := owners[h]; prior != "" && prior != c.id {
+				return nil, nil, errors.New("conflicting persisted input reservations")
+			}
+			owners[h] = c.id
+		}
+	}
+	return owners, abandoned, nil
+}
 
+func restoreReservations(state *WalletState) error {
+	var claims []inputClaim
+	for id, record := range state.Operations {
+		if record.Status == "confirmed" || record.Status == "expired" || record.Status == "reverted" && record.ResolvedAt != nil || record.Status == "cancelled" && record.ResolvedAt != nil || record.Status == "failed" && (!record.Externalized || record.ResolvedAt != nil) {
+			continue
+		}
+		inputs := record.Inputs
+		if len(inputs) == 0 {
+			var plan transaction.Plan
+			if err := json.Unmarshal(record.Plan, &plan); err != nil {
+				return err
+			}
+			for _, input := range plan.Inputs {
+				inputs = append(inputs, input.Commitment)
+			}
+		}
+		claims = append(claims, inputClaim{id, inputs, record.ReconcileOnly, record.Externalized || record.TransactionHash != (common.Hash{})})
+	}
+	owners, abandoned, err := reservationOwners(claims)
+	if err != nil {
+		return err
+	}
+	for id := range abandoned {
+		op := state.Operations[id]
+		op.Status = "failed"
+		op.WorkerID = ""
+		op.Proof = nil
+		op.CallData = nil
+		state.Operations[id] = op
+	}
+	for key, n := range state.Notes {
+		if abandoned[n.ReservedBy] {
+			n.ReservedBy = ""
+		}
+		if id := owners[key]; id != "" && (!n.Spent || state.Operations[id].ReconcileOnly) {
+			if prior := n.ReservedBy; prior != "" && prior != id && !(state.Operations[id].ReconcileOnly && state.Operations[prior].ReconcileOnly) {
+				return errors.New("conflicting persisted note reservations")
+			}
+			n.ReservedBy = id
+		}
+		state.Notes[key] = n
 	}
 	return nil
 }

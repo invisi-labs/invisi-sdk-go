@@ -167,7 +167,9 @@ func (s *WalletSession) refreshState(ctx context.Context, options StateRefreshOp
 		return e
 	}
 	if e = s.publicHistory.checkCanonical(ctx, public); e != nil {
-		_ = s.invalidate(ctx)
+		if s.publicHistory.options.Mode != CompactHistory {
+			_ = s.invalidate(ctx)
+		}
 		return e
 	}
 	before, e := s.fencedSnapshot(ctx)
@@ -258,6 +260,11 @@ func (s *WalletSession) refreshState(ctx context.Context, options StateRefreshOp
 	if current == nil || current.Hash() != b.Hash {
 		return errors.New("state refresh canonical anchor changed")
 	}
+	if before.Scan.Compact {
+		if e = restorePaymentReservations(&before); e != nil {
+			return e
+		}
+	}
 	if e = s.commitPrivateBatch(ctx, before.Scan.Generation, before.Revision, before); e != nil {
 		return e
 	}
@@ -296,6 +303,8 @@ func (s *WalletSession) refreshState(ctx context.Context, options StateRefreshOp
 	return nil
 }
 
+var errCreditReplaySuperseded = errors.New("Credit replay superseded by a newer revision")
+
 func (s *WalletSession) replayCredits(ctx context.Context, target protocolrpc.CanonicalBlock, size uint64, o ScanOptions, result *RefreshResult) error {
 	state, e := s.options.Store.ReadSnapshot(ctx, s.scope)
 	if e != nil {
@@ -315,123 +324,157 @@ func (s *WalletSession) replayCredits(ctx context.Context, target protocolrpc.Ca
 		from = state.Scan.CreditReplayCursor + 1
 	}
 	required, revision := state.Scan.CreditReplayTarget, state.Scan.CreditReplayRevision
+	span := s.publicHistory.fetchSpan(size)
 	for from <= required {
-		end := from + size - 1
+		end := from + span - 1
 		if end < from || end > required {
 			end = required
 		}
 		q := BlockRange{from, end}
-		page, e := s.publicHistory.Page(ctx, q, false)
-		if e != nil {
-			return e
-		}
-		if o.SkipStateRefresh {
-			checkpointed, err := s.checkpointEmptyCreditReplay(ctx, page, required, revision, end)
-			if err != nil {
+		e = s.publicHistory.walkPages(ctx, q, false, "forward", size, func(page PublicPage) error {
+			if page.Range.FromBlock != from {
+				return errors.New("noncontiguous Credit replay")
+			}
+			if err := s.replayCreditPage(ctx, page, required, revision, target, o, result); err != nil {
 				return err
 			}
-			if checkpointed {
-				if o.OnProgress != nil {
-					o.OnProgress(HistoryProgress{"committed", "credit-recovery", q, target})
-				}
-				from = end + 1
-				continue
-			}
-		}
-		before, e := s.options.Store.ReadSnapshot(ctx, s.scope)
-		if e != nil {
-			return e
-		}
-		if before.Scan.CreditReplayRevision != revision || before.Scan.CreditReplayTarget != required {
+			from = page.Range.ToBlock + 1
+			return nil
+		})
+		if errors.Is(e, errCreditReplaySuperseded) {
 			return nil
 		}
-		next, e := CloneState(before)
 		if e != nil {
 			return e
 		}
-		filter, e := contracts.NewInvisiCoreFilterer(s.scope.ProtocolAddress, nil)
-		if e != nil {
-			return e
-		}
-		// Index both roles and extend it while recovering successors. A later
-		// transition in the same transaction/page can spend a recovered child.
-		parents := make(map[common.Hash][]creditsession.StoredState, len(next.PostpaidCredit.Grants))
-		for _, previous := range next.PostpaidCredit.Grants {
-			parents[previous.Nullifier] = append(parents[previous.Nullifier], previous)
-		}
-		for _, tx := range page.Transactions {
-			for _, log := range tx.Receipt.Logs {
-				if log == nil || log.Address != s.scope.ProtocolAddress {
-					continue
-				}
-				draw, e := filter.ParseCreditStateTransition(*log)
-				if e != nil {
-					continue
-				}
-				for j, nf := range draw.State.Nullifiers {
-					for _, previous := range parents[common.Hash(nf)] {
-						commitment := common.Hash(draw.State.CreditCommitments[j])
-						key := creditsession.GrantKey(commitment, previous.Role)
-						if _, ok := next.PostpaidCredit.Grants[key]; ok {
-							continue
-						}
-						recovered, e := previous.Delivery.State.Recover(primitives.BigIntToElement(new(big.Int).SetBytes(nf[:])), primitives.BigIntToElement(commitment.Big()), primitives.BigIntToElement(new(big.Int).SetBytes(draw.State.RecoveryAmounts[j][:])), tx.Header.Time)
-						if e != nil {
-							return e
-						}
-						if _, e = s.rpc.GetMembership(ctx, s.protocol.Context(), protocolrpc.MembershipInput{TreeID: draw.OutputTreeId.Uint64(), LeafIndex: draw.CreditLeafIndices[j], Commitment: commitment}, target); e != nil {
-							return e
-						}
-						child := previous
-						child.Delivery.State = recovered
-						child.Commitment = commitment
-						nullifier, e := recovered.Nullifier()
-						if e != nil {
-							return e
-						}
-						child.Nullifier = common.Hash(nullifier.Bytes())
-						child.TreeID = draw.OutputTreeId.Uint64()
-						child.LeafIndex = uint16(draw.CreditLeafIndices[j])
-						child.Consumed = false
-						statusBlock := protocolrpc.CanonicalBlock{Number: tx.Header.Number.Uint64(), Hash: tx.Header.Hash(), ParentHash: tx.Header.ParentHash, Timestamp: tx.Header.Time}
-						_ = child.SetGrantStatus(1, &statusBlock)
-						child = child.MergeGrantStatusFrom(next.PostpaidCredit.Grants)
-						child.ReservedBy = ""
-						next.PostpaidCredit.Grants[key] = child
-						parents[child.Nullifier] = append(parents[child.Nullifier], child)
-						result.AddedCredits++
-					}
-				}
-			}
-		}
-		next.Scan.CreditReplayCursor = end
-		if end == required && next.Scan.CreditReplayRevision == revision {
-			next.Scan.CreditReplayTarget = 0
-			next.Scan.CreditReplayCursor = 0
-			next.Scan.CreditReplayFrom = 0
-		}
-		if !o.SkipStateRefresh {
-			head := next.Scan.ChainHead
-			if head != nil {
-				if e = s.checkKnownState(ctx, &next, *head); e != nil {
-					return e
-				}
-			}
-		}
-		if e = restoreCreditReservations(&next.PostpaidCredit); e != nil {
-			return e
-		}
-		e = s.commitPrivateBatch(ctx, next.Scan.Generation, before.Revision, next)
-		if e != nil {
-			return e
-		}
-		if o.OnProgress != nil {
-			o.OnProgress(HistoryProgress{"committed", "credit-recovery", q, target})
-		}
-		if end == required {
+		if from <= end || end == required {
 			break
 		}
-		from = end + 1
+	}
+	return nil
+}
+
+func (s *WalletSession) replayCreditPage(ctx context.Context, page PublicPage, required, revision uint64, target protocolrpc.CanonicalBlock, o ScanOptions, result *RefreshResult) error {
+	q, end := page.Range, page.Range.ToBlock
+	var addedCredits int
+	if o.SkipStateRefresh {
+		checkpointed, err := s.checkpointEmptyCreditReplay(ctx, page, required, revision, end)
+		if err != nil {
+			return err
+		}
+		if checkpointed {
+			if o.OnProgress != nil {
+				o.OnProgress(HistoryProgress{"committed", "credit-recovery", q, target})
+			}
+			return nil
+		}
+	}
+	before, e := s.fencedSnapshot(ctx)
+	if e != nil {
+		return e
+	}
+	if before.Invalidated {
+		return errors.New("wallet requires reset scan")
+	}
+	if before.Scan.CreditReplayRevision != revision || before.Scan.CreditReplayTarget != required {
+		return errCreditReplaySuperseded
+	}
+	next, e := CloneState(before)
+	if e != nil {
+		return e
+	}
+	filter, e := contracts.NewInvisiCoreFilterer(s.scope.ProtocolAddress, nil)
+	if e != nil {
+		return e
+	}
+	// Index both roles and extend it while recovering successors. A later
+	// transition in the same transaction/page can spend a recovered child.
+	parents := make(map[common.Hash][]creditsession.StoredState, len(next.PostpaidCredit.Grants))
+	for _, previous := range next.PostpaidCredit.Grants {
+		parents[previous.Nullifier] = append(parents[previous.Nullifier], previous)
+	}
+	for _, tx := range page.Transactions {
+		block := tx.block()
+		for _, log := range tx.logs() {
+			if log.Address != s.scope.ProtocolAddress {
+				continue
+			}
+			draw, e := filter.ParseCreditStateTransition(log)
+			if e != nil {
+				continue
+			}
+			for j, nf := range draw.State.Nullifiers {
+				for _, previous := range parents[common.Hash(nf)] {
+					commitment := common.Hash(draw.State.CreditCommitments[j])
+					key := creditsession.GrantKey(commitment, previous.Role)
+					if _, ok := next.PostpaidCredit.Grants[key]; ok {
+						continue
+					}
+					if tx.Receipt == nil {
+						if e = s.verifyCompactSource(ctx, block); e != nil {
+							return e
+						}
+					}
+					recovered, e := previous.Delivery.State.Recover(primitives.BigIntToElement(new(big.Int).SetBytes(nf[:])), primitives.BigIntToElement(commitment.Big()), primitives.BigIntToElement(new(big.Int).SetBytes(draw.State.RecoveryAmounts[j][:])), block.Timestamp)
+					if e != nil {
+						return e
+					}
+					input := protocolrpc.MembershipInput{TreeID: draw.OutputTreeId.Uint64(), LeafIndex: draw.CreditLeafIndices[j], Commitment: commitment}
+					if tx.Receipt == nil {
+						e = s.compactMembership(ctx, input, page.Block, next.Scan.ChainHead)
+					} else {
+						_, e = s.rpc.GetMembership(ctx, s.protocol.Context(), input, target)
+					}
+					if e != nil {
+						return e
+					}
+					child := previous
+					child.Delivery.State = recovered
+					child.Commitment = commitment
+					nullifier, e := recovered.Nullifier()
+					if e != nil {
+						return e
+					}
+					child.Nullifier = common.Hash(nullifier.Bytes())
+					child.TreeID = draw.OutputTreeId.Uint64()
+					child.LeafIndex = uint16(draw.CreditLeafIndices[j])
+					child.Consumed = false
+					statusBlock := block
+					child.SourceBlock = &statusBlock
+					_ = child.SetGrantStatus(1, &statusBlock)
+					child = child.MergeGrantStatusFrom(next.PostpaidCredit.Grants)
+					child.ReservedBy = ""
+					next.PostpaidCredit.Grants[key] = child
+					parents[child.Nullifier] = append(parents[child.Nullifier], child)
+					addedCredits++
+				}
+			}
+		}
+	}
+	next.Scan.CreditReplayCursor = end
+	if end == required && next.Scan.CreditReplayRevision == revision {
+		next.Scan.CreditReplayTarget = 0
+		next.Scan.CreditReplayCursor = 0
+		next.Scan.CreditReplayFrom = 0
+	}
+	if !o.SkipStateRefresh {
+		head := next.Scan.ChainHead
+		if head != nil {
+			if e = s.checkKnownState(ctx, &next, *head); e != nil {
+				return e
+			}
+		}
+	}
+	if e = restoreCreditReservations(&next.PostpaidCredit); e != nil {
+		return e
+	}
+	e = s.commitPrivateBatch(ctx, next.Scan.Generation, before.Revision, next)
+	if e != nil {
+		return e
+	}
+	result.AddedCredits += addedCredits
+	if o.OnProgress != nil {
+		o.OnProgress(HistoryProgress{"committed", "credit-recovery", q, target})
 	}
 	return nil
 }
@@ -446,7 +489,7 @@ func (s *WalletSession) fencedSnapshot(ctx context.Context) (WalletState, error)
 		if e != nil {
 			return v, e
 		}
-		if p.Generation != v.Scan.Generation {
+		if !s.publicHistory.acceptsScan(v.Scan, p) {
 			v.Invalidated = true
 		}
 	}
@@ -458,8 +501,8 @@ func (s *WalletSession) commitPrivateBatch(ctx context.Context, generation, revi
 	if e != nil {
 		return e
 	}
-	if public.Generation != generation {
-		return errors.New("public history generation changed")
+	if public.Generation != generation || !s.publicHistory.acceptsScan(next.Scan, public) {
+		return errors.New("public history generation or mode changed")
 	}
 	if e = s.options.Store.Update(ctx, s.scope, func(v *WalletState) error {
 		if v.Revision != revision {

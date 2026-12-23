@@ -16,6 +16,7 @@ import (
 )
 
 type StoredState struct {
+	SourceBlock           *protocolrpc.CanonicalBlock `json:",omitempty"`
 	Delivery              credit.DeliveryState
 	Commitment, Nullifier common.Hash
 	TreeID                uint64
@@ -39,15 +40,17 @@ type PreparationEvidence struct {
 }
 
 type Journal struct {
-	Preparation             *PreparationEvidence `json:",omitempty"`
-	SubmissionValidation    string               `json:",omitempty"`
-	RevocationSignature     []byte               `json:",omitempty"`
+	ResolvedAt              *protocolrpc.CanonicalBlock `json:",omitempty"`
+	Preparation             *PreparationEvidence        `json:",omitempty"`
+	SubmissionValidation    string                      `json:",omitempty"`
+	RevocationSignature     []byte                      `json:",omitempty"`
 	ID, WorkerID, Status    string
 	Intent                  credit.Intent
 	Proof                   *prover.ProofBundle
 	Calldata                []byte
 	TransactionHash         common.Hash
 	Externalized            bool
+	ReconcileOnly           bool `json:",omitempty"`
 	BroadcasterRequestID    string
 	BroadcasterRequest      *broadcaster.Submission
 	CancellationConfirmed   bool

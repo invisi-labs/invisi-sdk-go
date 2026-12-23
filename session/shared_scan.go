@@ -17,6 +17,16 @@ import (
 )
 
 type PrivateScanState struct {
+	// This wallet may lag another wallet sharing the public history cache.
+	// Never apply another account's newer checkpoint to our unverified branch.
+	VerifiedFinalizedHead *protocolrpc.CanonicalBlock `json:",omitempty"`
+	RewindRevision        uint64                      `json:",omitempty"`
+	// Offline discovery can merge intervals without proving they share a branch.
+	PendingBranch []protocolrpc.CanonicalBlock `json:",omitempty"`
+
+	// Compact prevents a later receipt-backed session from silently
+	// inheriting public-index discovery under the same account key.
+	Compact                                                      bool   `json:",omitempty"`
 	ResetRevision                                                uint64 `json:",omitempty"`
 	Generation                                                   uint64
 	Coverage                                                     []CoverageRange
@@ -28,6 +38,13 @@ type PrivateScanState struct {
 	CreditReplayFrom uint64
 	Unresolved       map[string]UnresolvedDelivery
 }
+
+// A successful receipt audit may replace compact discovery, but the wallet
+// still owns its old finality checkpoint and the original submission branch.
+func (scan PrivateScanState) hasCompactHistory() bool {
+	return scan.Compact || scan.RewindRevision != 0 || scan.VerifiedFinalizedHead != nil || len(scan.PendingBranch) != 0
+}
+
 type UnresolvedDelivery struct {
 	Method      wallet.Method
 	Params      wallet.DecryptParams
@@ -70,45 +87,91 @@ type ScanOptions struct {
 	OnProgress                       func(HistoryProgress)
 }
 
-func (s *WalletSession) historyTarget(ctx context.Context, o ScanOptions) (protocolrpc.CanonicalBlock, *protocolrpc.CanonicalBlock, error) {
-	indexedHead, e := s.rpc.GetIndexedHead(ctx, s.protocol.Context())
+func (s *WalletSession) historyHead(ctx context.Context) (*protocolrpc.CanonicalBlock, error) {
+	h, e := s.options.Provider.HeaderByNumber(ctx, nil)
 	if e != nil {
-		return protocolrpc.CanonicalBlock{}, nil, e
+		return nil, e
+	}
+	if h == nil || h.Number == nil || !h.Number.IsUint64() {
+		return nil, errors.New("invalid chain head")
+	}
+	return &protocolrpc.CanonicalBlock{Number: h.Number.Uint64(), Hash: h.Hash(), ParentHash: h.ParentHash, Timestamp: h.Time}, nil
+}
+
+func (s *WalletSession) historyTarget(ctx context.Context, o ScanOptions) (scanLimit, *protocolrpc.CanonicalBlock, error) {
+	compact := s.publicHistory.options.Mode == CompactHistory
+	var head *protocolrpc.CanonicalBlock
+	var e error
+	var indexedHead *protocolrpc.CanonicalBlock
+	if compact {
+		head, e = s.historyHead(ctx)
+		if e != nil {
+			return scanLimit{}, nil, e
+		}
+		if o.ToBlock != nil && *o.ToBlock > 1<<53-1 {
+			return scanLimit{}, nil, errors.New("invalid compact history target")
+		}
+		indexed, finalized, err := s.rpc.GetEventsHeads(ctx, s.protocol.Context(), head.Number)
+		if err != nil {
+			return scanLimit{}, nil, err
+		}
+		if indexed == nil {
+			return scanLimit{}, nil, errors.New("Protocol RPC has not indexed deployment")
+		}
+		if head.Number == indexed.Number && *head != *indexed {
+			return scanLimit{}, nil, errors.New("chain observation conflicts with history target")
+		}
+		if err = s.publicHistory.observeCompactHeads(ctx, head, indexed, finalized); err != nil {
+			return scanLimit{}, nil, err
+		}
+		// Caller-imposed historical bounds never replace the global target.
+		target := *indexed
+		if o.ToBlock != nil && *o.ToBlock < indexed.Number {
+			h, err := s.options.Provider.HeaderByNumber(ctx, new(big.Int).SetUint64(*o.ToBlock))
+			if err != nil {
+				return scanLimit{}, nil, err
+			}
+			if h == nil || h.Number == nil || !h.Number.IsUint64() || h.Number.Uint64() != *o.ToBlock {
+				return scanLimit{}, nil, errors.New("invalid compact target")
+			}
+			target = protocolrpc.CanonicalBlock{Number: *o.ToBlock, Hash: h.Hash(), ParentHash: h.ParentHash, Timestamp: h.Time}
+		}
+		return scanLimit{CanonicalBlock: target}, head, nil
+	}
+	indexedHead, e = s.rpc.GetIndexedHead(ctx, s.protocol.Context())
+	if e != nil {
+		return scanLimit{}, nil, e
 	}
 	if indexedHead == nil {
-		return protocolrpc.CanonicalBlock{}, nil, errors.New("Protocol RPC has not indexed deployment")
+		return scanLimit{}, nil, errors.New("Protocol RPC has not indexed deployment")
 	}
 	target := *indexedHead
 	if o.ToBlock != nil {
 		if *o.ToBlock > target.Number {
-			return target, nil, errors.New("requested range exceeds indexed head")
+			return scanLimit{}, nil, errors.New("requested range exceeds indexed head")
 		}
 		h, e := s.options.Provider.HeaderByNumber(ctx, new(big.Int).SetUint64(*o.ToBlock))
 		if e != nil {
-			return target, nil, e
+			return scanLimit{}, nil, e
 		}
 		if h == nil || h.Number == nil || !h.Number.IsUint64() || h.Number.Uint64() != *o.ToBlock {
-			return target, nil, errors.New("invalid indexed target")
+			return scanLimit{}, nil, errors.New("invalid indexed target")
 		}
 		target = protocolrpc.CanonicalBlock{Number: h.Number.Uint64(), Hash: h.Hash(), ParentHash: h.ParentHash, Timestamp: h.Time}
 	}
 	_, trusted := s.options.Provider.(*protocolrpc.TrustedProvider)
 	if o.ToBlock == nil || !trusted {
 		if e = s.canonical(ctx, target); e != nil {
-			return target, nil, e
+			return scanLimit{}, nil, e
 		}
 	}
-	h, e := s.options.Provider.HeaderByNumber(ctx, nil)
+	head, e = s.historyHead(ctx)
 	if e != nil {
-		return target, nil, e
+		return scanLimit{}, nil, e
 	}
-	if h == nil || h.Number == nil || !h.Number.IsUint64() {
-		return target, nil, errors.New("invalid chain head")
+	if head.Number < target.Number {
+		return scanLimit{}, nil, errors.New("chain observation conflicts with history target")
 	}
-	if h.Number.Uint64() < target.Number {
-		return target, nil, errors.New("chain observation precedes history target")
-	}
-	head := &protocolrpc.CanonicalBlock{Number: h.Number.Uint64(), Hash: h.Hash(), ParentHash: h.ParentHash, Timestamp: h.Time}
 	e = updatePublicHistory(ctx, s.publicHistory.options.Store, s.publicHistory.key, func(v *PublicHistoryState) error {
 		if v.KnownHead == nil || v.KnownHead.Number <= head.Number {
 			b := *head
@@ -121,9 +184,9 @@ func (s *WalletSession) historyTarget(ctx context.Context, o ScanOptions) (proto
 		return nil
 	})
 	if e != nil {
-		return target, nil, e
+		return scanLimit{}, nil, e
 	}
-	return target, head, nil
+	return scanLimit{CanonicalBlock: target}, head, nil
 }
 func scanSize(o ScanOptions) (uint64, error) {
 	n := o.PageSize
@@ -135,12 +198,18 @@ func scanSize(o ScanOptions) (uint64, error) {
 	}
 	return n, nil
 }
+func (s *WalletSession) pendingCompactRange(o ScanOptions, from, target uint64) bool {
+	return s.publicHistory.options.Mode == CompactHistory && !o.Offline && from > target &&
+		from >= s.protocol.Deployment().Protocol.FromBlock && from <= 1<<53-1 && (o.ToBlock == nil || from <= *o.ToBlock)
+}
+
 func (s *WalletSession) SynchronizeHistory(ctx context.Context, o ScanOptions) error {
 	size, e := scanSize(o)
 	if e != nil {
 		return e
 	}
-	target, _, e := s.historyTarget(ctx, o)
+	limit, _, e := s.historyTarget(ctx, o)
+	target := limit.CanonicalBlock
 	if e != nil {
 		return e
 	}
@@ -152,41 +221,26 @@ func (s *WalletSession) SynchronizeHistory(ctx context.Context, o ScanOptions) e
 	if o.FromBlock != nil {
 		from = *o.FromBlock
 	}
-	var ranges []BlockRange
-	if o.FromBlock != nil {
-		for n := from; n <= target.Number; {
-			end := n + size - 1
-			if end < n || end > target.Number {
-				end = target.Number
-			}
-			ranges = append(ranges, BlockRange{n, end})
-			if end == target.Number {
-				break
-			}
-			n = end + 1
-		}
-	} else {
-		ranges = PriorityRanges(v.Coverage, from, target.Number, size)
+	if s.pendingCompactRange(o, from, target.Number) {
+		return nil
 	}
-	for i, q := range ranges {
-		direction := "backward"
-		var highest uint64
-		for _, r := range v.Coverage {
-			if r.Block.Number > highest {
-				highest = r.Block.Number
-			}
-		}
-		if o.FromBlock != nil || (len(v.Coverage) == 0 && i == 0) || (len(v.Coverage) > 0 && q.FromBlock > highest) {
-			direction = "forward"
-		}
+	if from < s.protocol.Deployment().Protocol.FromBlock || from > target.Number {
+		return errors.New("invalid history scan range")
+	}
+	limit.generation = v.Generation
+	span := s.publicHistory.fetchSpan(size)
+	for q, direction := range historyWindows(v.Coverage, nil, from, target.Number, span, s.publicHistory.options.Mode, o.FromBlock != nil) {
 		if o.OnProgress != nil {
 			o.OnProgress(HistoryProgress{"processing", direction, q, target})
 		}
-		if _, e = s.publicHistory.Page(ctx, q, false); e != nil {
+		e = s.publicHistory.walkScanWindow(ctx, q, false, direction, size, limit, nil, func(page PublicPage) error {
+			if o.OnProgress != nil {
+				o.OnProgress(HistoryProgress{"committed", direction, page.Range, target})
+			}
+			return nil
+		})
+		if e != nil {
 			return e
-		}
-		if o.OnProgress != nil {
-			o.OnProgress(HistoryProgress{"committed", direction, q, target})
 		}
 	}
 	return nil
@@ -203,8 +257,42 @@ func (s *WalletSession) ScanHistory(ctx context.Context, d wallet.DeliveryDecryp
 }
 
 type stagedPublicPage struct {
-	Page       PublicPage
+	Page       *PublicPage
+	Window     BlockRange
+	Direction  string
 	Generation uint64
+}
+
+type scanLimit struct {
+	protocolrpc.CanonicalBlock
+
+	generation uint64
+}
+
+func (h *PublicHistory) walkScanWindow(ctx context.Context, q BlockRange, offline bool, direction string, size uint64, limit scanLimit, staged *stagedPublicPage, apply func(PublicPage) error) error {
+	remaining := true
+	if staged != nil && staged.Generation == limit.generation && staged.Window == q && staged.Direction == direction {
+		p := staged.Page
+		remaining = false
+		if p != nil {
+			if err := apply(*p); err != nil {
+				return err
+			}
+			if direction == "forward" {
+				remaining = p.Range.ToBlock < q.ToBlock
+				q.FromBlock = p.Range.ToBlock + 1
+			} else if p.Range.FromBlock > q.FromBlock {
+				remaining = true
+				q.ToBlock = p.Range.FromBlock - 1
+			}
+		}
+	}
+	if remaining {
+		if err := h.walkPages(ctx, q, offline, direction, size, apply); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryptor, o ScanOptions, ticket *shieldPreparationAnchor, staged *stagedPublicPage) (RefreshResult, error) {
@@ -225,10 +313,13 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 	if e != nil {
 		return result, e
 	}
+	var limit scanLimit
 	target := protocolrpc.CanonicalBlock{}
 	var head *protocolrpc.CanonicalBlock
 	if o.Offline {
-		if public.IndexedHead != nil {
+		if tip := highestCoverage(public.Coverage); s.publicHistory.options.Mode == CompactHistory && tip != nil && o.ToBlock == nil {
+			target = *tip
+		} else if public.IndexedHead != nil {
 			target = *public.IndexedHead
 		} else if state.Scan.IndexedHead != nil {
 			target = *state.Scan.IndexedHead
@@ -253,13 +344,29 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 			target = page.Block
 		}
 	} else {
-		target, head, e = s.historyTarget(ctx, o)
+		limit, head, e = s.historyTarget(ctx, o)
+		target = limit.CanonicalBlock
 		if e != nil {
 			return result, e
 		}
-		if e = s.publicHistory.checkCanonical(ctx, public); e != nil {
+		if s.publicHistory.options.Mode == CompactHistory {
+			public, e = s.publicHistory.Snapshot(ctx)
+			if e != nil {
+				return result, e
+			}
+			if !o.Reset {
+				state, e = s.reconcileCompactBranch(ctx, state, public, *head)
+				if e != nil {
+					return result, e
+				}
+			}
+		} else if e = s.publicHistory.checkCanonical(ctx, public); e != nil {
 			_ = s.invalidate(ctx)
 			if !o.Reset || !errors.Is(e, ErrPublicHistoryReorg) {
+				return result, e
+			}
+			state, e = s.options.Store.ReadSnapshot(ctx, s.scope)
+			if e != nil {
 				return result, e
 			}
 			public, e = s.publicHistory.Snapshot(ctx)
@@ -272,10 +379,33 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 	if o.FromBlock != nil {
 		from = *o.FromBlock
 	}
-	if from < s.protocol.Deployment().Protocol.FromBlock || from > target.Number {
+	pending := s.pendingCompactRange(o, from, target.Number)
+	if pending && o.Reset {
+		return result, ErrCompactHistoryPending
+	}
+	if from < s.protocol.Deployment().Protocol.FromBlock || from > target.Number && !pending {
 		return result, errors.New("invalid history scan range")
 	}
-	if !o.Reset && !o.Offline {
+	if !o.Reset && !o.Offline && s.publicHistory.options.Mode != CompactHistory && state.Scan.hasCompactHistory() {
+		if e = s.checkSubmissionBranch(ctx, state, nil); e != nil {
+			if errors.Is(e, ErrPublicHistoryReorg) {
+				_ = s.invalidate(ctx)
+			}
+			return result, e
+		}
+		if !state.Scan.Compact && len(state.Scan.PendingBranch) != 0 {
+			state.Invalidated = false
+			state.Scan.PendingBranch = nil
+			if e = s.commitPrivateBatch(ctx, public.Generation, state.Revision, state); e != nil {
+				return result, e
+			}
+			state, e = s.options.Store.ReadSnapshot(ctx, s.scope)
+			if e != nil {
+				return result, e
+			}
+		}
+	}
+	if !o.Reset && !o.Offline && s.publicHistory.options.Mode != CompactHistory && !state.Scan.hasCompactHistory() {
 		for _, saved := range []*protocolrpc.CanonicalBlock{state.ObservedThrough, state.CheckedThrough, state.DiscoveryThrough} {
 			if saved != nil {
 				if e = s.canonical(ctx, *saved); e != nil {
@@ -285,14 +415,18 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 			}
 		}
 	}
-	if state.Scan.Generation != public.Generation || state.Invalidated {
+	if !s.publicHistory.acceptsScan(state.Scan, public) || state.Invalidated && !(o.Offline && len(state.Scan.PendingBranch) > 0) {
 		if !o.Reset {
 			_ = s.invalidate(ctx)
 			return result, errors.New("wallet requires reset scan")
 		}
 	}
+	resetPending := o.Reset
 	if o.Reset {
-		if store, ok := s.recordStore(); ok {
+		if from != s.protocol.Deployment().Protocol.FromBlock {
+			return result, errors.New("reset must start at deployment")
+		}
+		if store, ok := s.recordStore(); ok && s.publicHistory.options.Mode != CompactHistory && !state.Scan.hasCompactHistory() {
 			if restorer, ok := store.(JournalRestorer); ok {
 				finishWrite := storewatch.WriteAdapter(store, s.scope.Key())
 				e = restorer.RestoreExternalizedOperations(ctx, s.scope)
@@ -307,7 +441,7 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 			}
 		}
 		for _, saved := range []*protocolrpc.CanonicalBlock{state.ObservedThrough, state.CheckedThrough, state.DiscoveryThrough} {
-			if saved != nil && !o.Offline {
+			if saved != nil && !o.Offline && s.publicHistory.options.Mode != CompactHistory && !state.Scan.hasCompactHistory() {
 				if err := s.canonical(ctx, *saved); err != nil {
 					if err = s.invalidate(ctx); err != nil {
 						return result, err
@@ -320,172 +454,235 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 				}
 			}
 		}
-		if from != s.protocol.Deployment().Protocol.FromBlock {
-			return result, errors.New("reset must start at deployment")
-		}
-		e = s.options.Store.Update(ctx, s.scope, func(v *WalletState) error {
-			v.Notes = map[common.Hash]StoredNote{}
-			v.PostpaidCredit.Grants = map[string]creditsession.StoredState{}
-			v.Scan = PrivateScanState{Generation: public.Generation, ResetRevision: v.Revision + 1}
-			v.DiscoveryThrough = nil
-			v.ObservedThrough = nil
-			v.CheckedThrough = nil
-			v.Invalidated = true
-			return nil
-		})
-		if e != nil {
-			return result, e
-		}
-		state, e = s.options.Store.ReadSnapshot(ctx, s.scope)
-		if e != nil {
-			return result, e
-		}
+		// Reset is a scan plan until the first verified page commits.
+		// A pending or rejected response must leave private inventory intact.
+		state.Scan.Coverage = nil
 	}
-	ranges := AccountPriorityRanges(state.Scan.Coverage, public.Pages, from, target.Number, size)
-	var forwardStart *uint64
-	if len(ranges) > 0 {
-		if len(state.Scan.Coverage) == 0 {
-			n := ranges[0].FromBlock
-			forwardStart = &n
-		} else {
-			var highest uint64
-			for _, r := range state.Scan.Coverage {
-				if r.Block.Number > highest {
-					highest = r.Block.Number
-				}
-			}
-			if highest < target.Number {
-				n := highest + 1
-				forwardStart = &n
-			}
-		}
-	}
-	for _, q := range ranges {
+	resetRevision := state.Scan.ResetRevision
+	limit.generation = public.Generation
+	span := s.publicHistory.fetchSpan(size)
+	for q, direction := range historyWindows(state.Scan.Coverage, public.Pages, from, target.Number, span, s.publicHistory.options.Mode, false) {
 		if e = ctx.Err(); e != nil {
 			return result, e
-		}
-		direction := "backward"
-		if forwardStart != nil && q.FromBlock >= *forwardStart {
-			direction = "forward"
 		}
 		if o.OnProgress != nil {
 			o.OnProgress(HistoryProgress{"processing", direction, q, target})
 		}
-		var page PublicPage
-		var e error
-		if staged != nil && staged.Generation == public.Generation && staged.Page.Range == q {
-			page = staged.Page
-			staged = nil
-		} else {
-			page, e = s.publicHistory.Page(ctx, q, o.Offline)
-		}
-		if e != nil {
-			return result, e
-		}
-		before, e := s.options.Store.ReadSnapshot(ctx, s.scope)
-		if e != nil {
-			return result, e
-		}
-		next, e := CloneState(before)
-		if e != nil {
-			return result, e
-		}
-		if next.Scan.Unresolved == nil {
-			next.Scan.Unresolved = map[string]UnresolvedDelivery{}
-		}
-		resolver, e := s.pageResolver(ctx, d, page)
-		if e != nil {
-			return result, e
-		}
-		for _, tx := range page.Transactions {
-			wrapped := func(m wallet.Method, p wallet.DecryptParams) (any, error) {
-				v, e := resolver(m, p)
-				if errors.Is(e, wallet.ErrAuthenticationFailed) {
-					next.Scan.Unresolved[walletFingerprint(m, p)] = UnresolvedDelivery{m, p, tx, page.Block}
-					return nil, wallet.ErrNotRecipient
-				}
-				return v, e
-			}
-			ns, cs, _, e := s.readPublicTransaction(ctx, tx, page.Block, wrapped)
+		apply := func(page PublicPage) error {
+			q := page.Range
+			var addedNotes, addedCredits int
+			before, e := s.options.Store.ReadSnapshot(ctx, s.scope)
 			if e != nil {
-				return result, e
+				return e
 			}
-			for _, n := range ns {
-				old, ok := next.Notes[n.Commitment]
-				if !ok {
-					result.AddedNotes++
+			// Another session can reset, invalidate or switch discovery mode
+			// while this session is downloading the next public page.
+			if !resetPending && (before.Invalidated && !(o.Offline && len(before.Scan.PendingBranch) > 0) || before.Scan.ResetRevision != resetRevision || !s.publicHistory.acceptsScan(before.Scan, public)) {
+				return errors.New("wallet scan changed during discovery")
+			}
+			next, e := CloneState(before)
+			if e != nil {
+				return e
+			}
+			if resetPending {
+				if before.Revision != state.Revision {
+					return errors.New("wallet changed during reset scan")
 				}
-				n.ReservedBy = old.ReservedBy
-				next.Notes[n.Commitment] = n
-			}
-			for _, c := range cs {
-				k := creditsession.GrantKey(c.Commitment, c.Role)
-				old, ok := next.PostpaidCredit.Grants[k]
-				if !ok {
-					result.AddedCredits++
-					scheduleCreditReplay(&next.Scan, tx.Receipt.BlockNumber.Uint64(), target.Number)
+				next.Notes = map[common.Hash]StoredNote{}
+				next.PostpaidCredit.Grants = map[string]creditsession.StoredState{}
+				next.Scan = PrivateScanState{Generation: public.Generation, ResetRevision: before.Revision + 1}
+				if s.publicHistory.options.Mode == CompactHistory || before.Scan.hasCompactHistory() {
+					if e = s.prepareCompactReset(ctx, before, &next, public, o.Offline); e != nil {
+						return e
+					}
 				}
-				c.ReservedBy = old.ReservedBy
-				c = c.MergeGrantStatusFrom(next.PostpaidCredit.Grants)
-				c.Consumed = c.Consumed || old.Consumed
-				next.PostpaidCredit.Grants[k] = c
+				next.PreparationSnapshot = nil
+				next.DiscoveryThrough = nil
+				next.ObservedThrough = nil
+				next.CheckedThrough = nil
 			}
+			if next.Scan.Unresolved == nil {
+				next.Scan.Unresolved = map[string]UnresolvedDelivery{}
+			}
+			replayThrough := target.Number
+			if s.publicHistory.options.Mode == CompactHistory {
+				// Never schedule replay through a speculative tail. Include
+				// newer descendants already scanned during backward recovery.
+				replayThrough = compactReplayThrough(&next.Scan, page.Block.Number)
+				if next.Scan.CreditReplayTarget != 0 && replayThrough > next.Scan.CreditReplayTarget {
+					next.Scan.CreditReplayTarget = replayThrough
+					next.Scan.CreditReplayRevision++
+				}
+			}
+			groups := [][]PublicTransaction{page.Transactions}
+			if o.Offline && s.publicHistory.options.Mode == CompactHistory {
+				groups = compactGroups(page.Transactions, size)
+			}
+			for _, txs := range groups {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				resolver, e := s.pageResolver(ctx, d, PublicPage{Transactions: txs})
+				if e != nil {
+					return e
+				}
+				for _, tx := range txs {
+					if len(tx.Batch.Outputs)+len(tx.Batch.CreditStates) == 0 {
+						continue
+					}
+					wrapped := func(m wallet.Method, p wallet.DecryptParams) (any, error) {
+						v, e := resolver(m, p)
+						if e == nil && o.Offline && !tx.PositionValidated {
+							return nil, ErrOnlineMembershipRequired
+						}
+						if errors.Is(e, wallet.ErrAuthenticationFailed) {
+							next.Scan.Unresolved[walletFingerprint(m, p)] = UnresolvedDelivery{m, p, tx, page.Block}
+							return nil, wallet.ErrNotRecipient
+						}
+						return v, e
+					}
+					ns, cs, _, e := s.readPublicTransaction(ctx, tx, page.Block, head, wrapped)
+					if e != nil {
+						return e
+					}
+					for _, n := range ns {
+						old, ok := next.Notes[n.Commitment]
+						if !ok {
+							addedNotes++
+						}
+						n.ReservedBy = old.ReservedBy
+						next.Notes[n.Commitment] = n
+					}
+					for _, c := range cs {
+						k := creditsession.GrantKey(c.Commitment, c.Role)
+						old, ok := next.PostpaidCredit.Grants[k]
+						if !ok {
+							addedCredits++
+							scheduleCreditReplay(&next.Scan, tx.block().Number, replayThrough)
+						}
+						c.ReservedBy = old.ReservedBy
+						c = c.MergeGrantStatusFrom(next.PostpaidCredit.Grants)
+						c.Consumed = c.Consumed || old.Consumed
+						next.PostpaidCredit.Grants[k] = c
+					}
+				}
+			}
+			if o.Offline && !resetPending && (s.publicHistory.options.Mode == CompactHistory || before.Scan.hasCompactHistory()) {
+				points, err := s.compactBranchPoints(ctx, &next)
+				if err != nil {
+					return err
+				}
+				keepUnverifiedEndpoints(&next.Scan, points, public, page.Block)
+			}
+			hadCoverage := len(next.Scan.Coverage) > 0
+			next.Scan.Coverage, e = MergeCoverage(next.Scan.Coverage, CoverageRange{q.FromBlock, page.Block})
+			if e != nil {
+				return e
+			}
+			next.Scan.Generation = public.Generation
+			next.Scan.Compact = s.publicHistory.options.Mode == CompactHistory
+			if next.Scan.Compact {
+				if !before.Scan.Compact {
+					next.Scan.IndexedHead = nil
+				}
+				next.Scan.IndexedHead = higherCompactHead(next.Scan.IndexedHead, public.IndexedHead)
+				if !o.Offline && public.FinalizedHead != nil {
+					next.Scan.VerifiedFinalizedHead = higherCompactHead(next.Scan.VerifiedFinalizedHead, public.FinalizedHead)
+				}
+			} else {
+				next.Scan.IndexedHead = &target
+			}
+			if head != nil {
+				next.Scan.ChainHead = head
+			}
+			if next.Scan.RecoveryBoundary == 0 && !(next.Scan.Compact && hadCoverage && s.protocol.Deployment().Protocol.FromBlock == 0) {
+				next.Scan.RecoveryBoundary = q.FromBlock
+			}
+			// A transition without ciphertext matters only for our own parent.
+			if creditReplayRelevant(next, page) {
+				scheduleCreditReplay(&next.Scan, q.FromBlock, replayThrough)
+			}
+			next.ObservedThrough = &target
+			if s.publicHistory.options.Mode == CompactHistory {
+				next.ObservedThrough = &page.Block
+				for _, r := range next.Scan.Coverage {
+					if r.Block.Number > next.ObservedThrough.Number {
+						b := r.Block
+						next.ObservedThrough = &b
+					}
+				}
+			}
+			next.DiscoveryThrough = nil
+			if full := FullyScannedHeight(next.Scan.Coverage, s.protocol.Deployment().Protocol.FromBlock); full != nil {
+				for _, r := range next.Scan.Coverage {
+					if r.Block.Number == *full {
+						b := r.Block
+						next.DiscoveryThrough = &b
+					}
+				}
+			}
+			next.Invalidated = len(next.Scan.PendingBranch) > 0
+			if !o.Offline && !o.SkipStateRefresh {
+				if e = s.checkKnownState(ctx, &next, *head); e != nil {
+					return e
+				}
+			}
+			if e = restorePaymentReservations(&next); e != nil {
+				return e
+			}
+			if !o.Offline {
+				if next.Scan.Compact && page.Block != target {
+					if e = s.canonical(ctx, page.Block); e != nil {
+						return e
+					}
+				}
+				if e = s.canonical(ctx, target); e != nil {
+					if !next.Scan.Compact {
+						_ = s.invalidate(ctx)
+					}
+					return e
+				}
+			}
+			e = s.commitPrivateBatch(ctx, public.Generation, before.Revision, next)
+			if e != nil {
+				return e
+			}
+			resetRevision = next.Scan.ResetRevision
+			resetPending = false
+			if !next.Scan.Compact || result.Block == nil || result.Block.Number < page.Block.Number {
+				result.Block = &page.Block
+			}
+			result.AddedNotes += addedNotes
+			result.AddedCredits += addedCredits
+			if o.OnProgress != nil {
+				o.OnProgress(HistoryProgress{"committed", direction, q, target})
+			}
+			return nil
 		}
-		next.Scan.Coverage, e = MergeCoverage(next.Scan.Coverage, CoverageRange{q.FromBlock, page.Block})
+		e = s.publicHistory.walkScanWindow(ctx, q, o.Offline, direction, size, limit, staged, apply)
+		staged = nil
 		if e != nil {
 			return result, e
 		}
-		next.Scan.Generation = public.Generation
-		next.Scan.IndexedHead = &target
-		if head != nil {
-			next.Scan.ChainHead = head
-		}
-		if next.Scan.RecoveryBoundary == 0 {
-			next.Scan.RecoveryBoundary = q.FromBlock
-		}
-		// New owned states above schedule replay through the frozen target, including
-		// descendants in newer pages that were scanned before this parent. Without
-		// ciphertext, a transition is relevant only when its parent nullifier is ours.
-		if creditReplayRelevant(next, page) {
-			scheduleCreditReplay(&next.Scan, q.FromBlock, target.Number)
-		}
-		next.ObservedThrough = &target
-		next.DiscoveryThrough = nil
-		if full := FullyScannedHeight(next.Scan.Coverage, s.protocol.Deployment().Protocol.FromBlock); full != nil {
-			for _, r := range next.Scan.Coverage {
-				if r.Block.Number == *full {
-					b := r.Block
-					next.DiscoveryThrough = &b
-				}
-			}
-		}
-		next.Invalidated = false
-		if !o.Offline && !o.SkipStateRefresh {
-			if e = s.checkKnownState(ctx, &next, *head); e != nil {
-				return result, e
-			}
-		}
-		if e = restoreReservations(&next); e != nil {
+	}
+	if resetPending {
+		return result, ErrCompactHistoryPending
+	}
+	// Even a successful empty response may advance the independently
+	// verified target. It proves no new coverage. Delay the write until
+	// after page processing, so a rejected first page changes no inventory.
+	if !o.Offline && result.Block == nil && s.publicHistory.options.Mode == CompactHistory &&
+		public.IndexedHead != nil && (state.Scan.IndexedHead == nil || state.Scan.IndexedHead.Number < public.IndexedHead.Number) {
+		state.Scan.IndexedHead = public.IndexedHead
+		state.Scan.Compact = true
+		if e = s.commitPrivateBatch(ctx, public.Generation, state.Revision, state); e != nil {
 			return result, e
 		}
-		if e = restoreCreditReservations(&next.PostpaidCredit); e != nil {
-			return result, e
-		}
-		if !o.Offline {
-			if e = s.canonical(ctx, target); e != nil {
-				_ = s.invalidate(ctx)
-				return result, e
-			}
-		}
-		e = s.commitPrivateBatch(ctx, public.Generation, before.Revision, next)
-		if e != nil {
-			return result, e
-		}
-		result.Block = &page.Block
-		state = next
-		if o.OnProgress != nil {
-			o.OnProgress(HistoryProgress{"committed", direction, q, target})
-		}
+	}
+	if pending {
+		// A future range is an empty poll. Persist its verified target above
+		// without issuing unrelated replay or inventory requests.
+		return result, nil
 	}
 	if !o.Offline {
 		if e = s.replayCredits(ctx, target, size, o, &result); e != nil {
@@ -534,7 +731,8 @@ func (s *WalletSession) stageSharedRefresh(ctx context.Context, o RefreshOptions
 	if e != nil {
 		return nil, e
 	}
-	target, _, e := s.historyTarget(ctx, options)
+	limit, _, e := s.historyTarget(ctx, options)
+	target := limit.CanonicalBlock
 	if e != nil {
 		return nil, e
 	}
@@ -550,26 +748,38 @@ func (s *WalletSession) stageSharedRefresh(ctx context.Context, o RefreshOptions
 	if options.FromBlock != nil {
 		from = *options.FromBlock
 	}
-	if from < s.protocol.Deployment().Protocol.FromBlock || from > target.Number {
+	pending := s.pendingCompactRange(options, from, target.Number)
+	if from < s.protocol.Deployment().Protocol.FromBlock || (from > target.Number && !pending) {
 		return nil, errors.New("invalid refresh range")
 	}
 	public, e := s.publicHistory.Snapshot(ctx)
 	if e != nil {
 		return nil, e
 	}
-	ranges := AccountPriorityRanges(coverage, public.Pages, from, target.Number, size)
+	window, direction, haveWindow := firstHistoryWindow(coverage, public.Pages, from, target.Number, s.publicHistory.fetchSpan(size), s.publicHistory.options.Mode)
 	var staged *stagedPublicPage
-	if len(ranges) > 0 {
+	if haveWindow {
 		generation := public.Generation
-		var page PublicPage
-		if page, e = s.publicHistory.Page(ctx, ranges[0], false); e != nil {
+		var first *PublicPage
+		stage := func() error {
+			stop := errors.New("first public batch staged")
+			err := s.publicHistory.walkPages(ctx, window, false, direction, size, func(p PublicPage) error {
+				first = &p
+				return stop
+			})
+			if errors.Is(err, stop) {
+				return nil
+			}
+			return err
+		}
+		if e = stage(); e != nil {
 			if o.Reset && errors.Is(e, ErrPublicHistoryReorg) {
 				snapshot, err := s.publicHistory.Snapshot(ctx)
 				if err != nil {
 					return nil, err
 				}
 				generation = snapshot.Generation
-				page, e = s.publicHistory.Page(ctx, ranges[0], false)
+				e = stage()
 			}
 			if e != nil {
 				return nil, e
@@ -582,10 +792,12 @@ func (s *WalletSession) stageSharedRefresh(ctx context.Context, o RefreshOptions
 		if public.Generation != generation {
 			return nil, errors.New("public history generation changed during staging")
 		}
-		staged = &stagedPublicPage{Page: page, Generation: generation}
+		staged = &stagedPublicPage{Page: first, Generation: generation, Window: window, Direction: direction}
 	}
 	height := target.Number
-	o.ToBlock = &height
+	if !pending {
+		o.ToBlock = &height
+	}
 	return &PendingWalletRefresh{Block: &target, session: s, base: base, options: o, staged: staged, shieldCapture: ticket}, nil
 }
 

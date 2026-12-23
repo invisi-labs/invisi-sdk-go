@@ -74,7 +74,7 @@ func (s *WalletSession) checkpointEmptyCreditReplay(ctx context.Context, page Pu
 	if err != nil {
 		return false, err
 	}
-	if public.Generation != before.Scan.Generation {
+	if !s.publicHistory.acceptsScan(before.Scan, public) {
 		return false, errors.New("public history generation changed")
 	}
 	c := CreditReplayCheckpoint{Revision: before.Revision, Generation: before.Scan.Generation, ReplayRevision: replayRevision, Target: required, Cursor: cursor}

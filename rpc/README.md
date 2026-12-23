@@ -10,6 +10,13 @@ Module version: `1.2.0`. See the [SDK repository](https://github.com/invisi-labs
 
 | Method | Response |
 | --- | --- |
+| `GetEvents(ctx, scope, request)` | One compact index page with public ABI arguments and optional coverage |
+| `ScanEvents(ctx, scope, request, visit)` | Streams completed intervals and reassembles fragmented heights before calling `visit` |
+| `GetEventsTarget(ctx, scope, through)` | Authenticated indexed prefix bounded by the local chain height supplied by the caller |
+| `GetEventsBounds(ctx, scope, through)` | The same authenticated upper bound and the index height reported by that single status read |
+| `GetEventsHeads(ctx, scope, readerHeight)` | Authenticated indexed scan target and an optional, independently verified finalized checkpoint from one status read |
+| `GetEventMembership(ctx, scope, input, block)` | Verified path for a locally owned compact delivery at a covered height |
+| `GetEventMemberships(ctx, scope, inputs, block, minIndexed)` | Up to 256 paths verified at the observation block using roots no newer than both the index and the observation. Requires indexed coverage through `minIndexed`. |
 | `GetMemberships(ctx, scope, inputs, block)` | Ordered, fully verified paths; up to 256 inputs sharing status/finality and one root per tree |
 | `GetNoteUpdates(ctx, scope, range)` | `ProtocolNoteUpdates{Block, Notes}` |
 | `GetCreditTransitions(ctx, scope, range)` | `ProtocolCreditUpdates{Block, Transitions}` |
@@ -25,7 +32,7 @@ Module version: `1.2.0`. See the [SDK repository](https://github.com/invisi-labs
 
 Creation registers authority without principal funding; an optional authorized fee is pulled from the owner wallet. A Credit draw consumes N states, produces N successor states and one ordinary receiver Note. Payer totals and grant usage are gross; the Note amount is gross minus the fee accrued to the broadcaster ledger. Update consumes/replaces a state while preserving its original grant namespace and may charge an authorized owner fee. Revocation may charge an authorized owner fee and permanently disables the public grant ID without a new state, Note, nullifier or ZK proof. Supported transition names are `CreditCreated`, `CreditDraw`, `CreditStateTransition`, `CreditUpdated` and `CreditRevoked`; obsolete prepaid top-up/cancellation models are rejected.
 
-Mixed `GetUpdates`, `GetOutputs`, `GetCreditOutputs`, `GetEncryptedOutputs`, `GetTransactionUpdates`, `ProtocolOutput`, `ProtocolUpdates` and `ProtocolTransactionUpdates` are removed. Migrate callers to the explicit methods/types. Range pages accept up to `MaxUpdateBlocks = 10000` inclusive deployment blocks. Detection and authenticated decryption run locally; RPC clients never transmit account detection keys. Status contains only the indexed head after deployment/version validation. Context cancellation applies to all network requests; no failure falls back to chain-log scanning.
+Mixed `GetUpdates`, `GetOutputs`, `GetCreditOutputs`, `GetEncryptedOutputs`, `GetTransactionUpdates`, `ProtocolOutput`, `ProtocolUpdates` and `ProtocolTransactionUpdates` are removed. Migrate callers to the explicit methods/types. Legacy Note and Credit update pages accept up to `MaxUpdateBlocks = 10000` inclusive deployment blocks. Detection and authenticated decryption run locally; RPC clients never transmit account detection keys. Status contains only the indexed head after deployment/version validation. Context cancellation applies to all network requests; no failure falls back to chain-log scanning.
 
 Transaction availability is separate from EVM success. `not_found` has no mined block, receipt status or collections. `pending_index` has a canonical mined block and receipt status but nil collections. `indexed` has non-nil typed arrays, empty for unrelated or reverted transactions. Indexed results require a canonical checkpoint; unindexed states may preserve a stale observed checkpoint. Every collection item must match the requested transaction and canonical block. Conflicts, unsafe wire integers and reorganizations fail explicitly.
 
@@ -36,6 +43,28 @@ Block binding authenticates the block reference, not the truth/completeness of a
 The server migration uses fresh index format 3 and snapshot format 2 with explicit backup/reindex/rollback. This client changes neither server databases nor wallet stores.
 
 Verification: from the repository root, run `python3 scripts/test-modules.py` to check every module and the examples.
+
+### Compact public history
+
+Load the deployment first. For a fresh scan, set `FromBlock`, `ToBlock` and `Direction` in `rpc.EventsRequest`. Both endpoints count toward `MaxEventBlocks` (1,000,000). Use `"forward"` or `"backward"`. A non-nil `BlockHash` pins the requested upper endpoint in both directions.
+
+```go
+request := rpc.EventsRequest{FromBlock: from, ToBlock: to, Direction: "backward"}
+err := client.ScanEvents(ctx, scope, request, func(batch rpc.EventsBatch) error {
+    // Verify batch.Covered.EndHash at Through before recording progress.
+    return processAndCheckpoint(ctx, batch)
+})
+```
+
+`ScanEvents` preserves the original request through opaque cursors. It validates deployment identity, event ABI, ordering, fragment continuity and coverage boundaries. Cursors can contain up to 4,096 bytes. The scanner rejects repeated transaction hashes across pages and limits buffered incomplete pages to 64 MiB per fragmented block. `GetEvents` exposes individual pages for custom consumers, including incomplete blocks.
+
+On a continuation error `-32102` with reason `CURSOR_INVALID` or no error data (RPC v1.4.0), `ScanEvents` rechecks the highest delivered endpoint, if any, and restarts from the first unfinished height. Each scan allows at most two restarts. An unfinished block restarts at part zero. Completed intervals are never delivered again within the scan. An explicit `ANCHOR_MISMATCH`, an unknown reason, or a failed endpoint check stops the scan. Check canonical history before starting a new scan after an error. Recovery only issues read requests. It never retries a payment.
+
+The reported index height may exceed the authenticated request bound. Only verified `Covered` intervals advance discovery. The callback can receive an empty block list for a completed interval. An unpinned request can be clipped to the indexed head. A covered endpoint never proves finality. A healthy index below the requested start produces zero callbacks. Retry missing intervals later with a fresh request. A visitor error stops the scan. RPC failures preserve their error codes.
+
+Use `GetEventsHeads` with the current reader height, even for a short historical request. The first result is bounded by both the RPC index and the reader. The second result requires a canonical block and a native `finalized` observation that authenticates the RPC finality claim. If the finalized head is ahead of the index, the checkpoint uses the authenticated indexed block. Missing or unverified finality leaves the checkpoint unset. Neither result grants coverage.
+
+`EventTransaction.Logs` reconstructs public log encodings for local decoding. A compact response alone supplies no independent receipt or completeness proof. The [wallet session](../session/README.md#shared-public-history) checks anchors with its provider and verifies owned positions after local decryption.
 
 ### Ordinary Core broadcaster quoting
 

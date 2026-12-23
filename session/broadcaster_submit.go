@@ -86,6 +86,9 @@ func (o *Operation) cancelViaBroadcaster(ctx context.Context, c *broadcaster.Cli
 		record.Status = "cancelled"
 		record.ResolvedAt = state.CheckedThrough
 		state.Operations[o.plan.ID] = record
+		if record.ReconcileOnly {
+			return restoreReservations(state)
+		}
 		return nil
 	})
 	if e == nil {

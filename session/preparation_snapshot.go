@@ -233,7 +233,12 @@ func (s *WalletSession) finishPreparationSnapshot(ctx context.Context, before *W
 		}
 		for offset := 0; offset < len(missing); offset += protocolrpc.MaxMembershipBatch {
 			end := min(offset+protocolrpc.MaxMembershipBatch, len(missing))
-			found, e := s.rpc.GetMemberships(ctx, s.protocol.Context(), missing[offset:end], b)
+			var found []protocolrpc.Membership
+			if s.publicHistory.options.Mode == CompactHistory {
+				found, e = s.rpc.GetEventMemberships(ctx, s.protocol.Context(), missing[offset:end], b, s.protocol.Deployment().Protocol.FromBlock)
+			} else {
+				found, e = s.rpc.GetMemberships(ctx, s.protocol.Context(), missing[offset:end], b)
+			}
 			if e != nil {
 				return e
 			}

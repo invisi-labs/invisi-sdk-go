@@ -17,6 +17,18 @@ const MaxMembershipBatch = 256
 // Inputs from the same tree share one root covering their highest leaf. All
 // evidence is private to this call; no mutable status survives into another call.
 func (c *ProtocolRpcClient) GetMemberships(ctx context.Context, scope DeploymentContext, inputs []MembershipInput, block CanonicalBlock) ([]Membership, error) {
+	return c.getMemberships(ctx, scope, inputs, block, nil)
+}
+
+// GetEventMemberships verifies compact paths at the observation block. The
+// index must cover at least minIndexed (the covered page end for discovery).
+// Only roots within both the index and the provider's observation are eligible.
+// A newer root can cover older leaves without advancing discovery coverage.
+func (c *ProtocolRpcClient) GetEventMemberships(ctx context.Context, scope DeploymentContext, inputs []MembershipInput, block CanonicalBlock, minIndexed uint64) ([]Membership, error) {
+	return c.getMemberships(ctx, scope, inputs, block, &minIndexed)
+}
+
+func (c *ProtocolRpcClient) getMemberships(ctx context.Context, scope DeploymentContext, inputs []MembershipInput, block CanonicalBlock, minIndexed *uint64) ([]Membership, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -62,7 +74,17 @@ func (c *ProtocolRpcClient) GetMemberships(ctx context.Context, scope Deployment
 			g.root = &root
 		}
 	}
-	if _, err = c.GetIndexedHead(ctx, scope); err != nil {
+	rootLimit := block
+	if minIndexed != nil {
+		target, err := c.GetEventsTarget(ctx, scope, block.Number)
+		if err != nil {
+			return nil, err
+		}
+		if target == nil || target.Number < *minIndexed || (target.Number == block.Number && *target != block) {
+			return nil, errors.New("compact membership block unavailable")
+		}
+		rootLimit = *target
+	} else if _, err = c.GetIndexedHead(ctx, scope); err != nil {
 		return nil, err
 	}
 	if _, err = c.canonical(ctx, block); err != nil {
@@ -78,7 +100,7 @@ func (c *ProtocolRpcClient) GetMemberships(ctx context.Context, scope Deployment
 			if root.TreeID != g.tree || root.LeafCount > 1<<primitives.TreeDepth {
 				return nil, errors.New("invalid root metadata")
 			}
-			if root.Block.Number > block.Number || root.Block.Number < d.Protocol.FromBlock || root.LeafCount <= g.highest || (g.root != nil && root.Root != *g.root) {
+			if root.Block.Number > rootLimit.Number || root.Block.Number < d.Protocol.FromBlock || root.LeafCount <= g.highest || (g.root != nil && root.Root != *g.root) {
 				continue
 			}
 			if _, err = primitives.HexToElement(root.Root.Hex()); err != nil {
@@ -135,6 +157,7 @@ func (c *ProtocolRpcClient) GetMemberships(ctx context.Context, scope Deployment
 	// A batch shares root evidence across paths. Recheck every distinct numeric
 	// root anchor before publishing that shared evidence, not just the target.
 	anchors := map[uint64]CanonicalBlock{block.Number: block}
+	anchors[rootLimit.Number] = rootLimit
 	for _, group := range groups {
 		anchor := group.selected.Block
 		if prior, exists := anchors[anchor.Number]; exists && prior != anchor {

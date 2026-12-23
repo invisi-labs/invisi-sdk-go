@@ -94,7 +94,7 @@ func Connect(ctx context.Context, options Options) (*WalletSession, error) {
 			return nil, e
 		}
 	}
-	expectedHistory, e := NewPublicHistory(PublicHistoryOptions{Protocol: options.Protocol, Provider: s.options.Provider, ProtocolRPC: s.rpc})
+	expectedHistory, e := NewPublicHistory(PublicHistoryOptions{Mode: s.publicHistory.options.Mode, Protocol: options.Protocol, Provider: s.options.Provider, ProtocolRPC: s.rpc})
 	if e != nil {
 		return nil, e
 	}
@@ -121,7 +121,7 @@ func Connect(ctx context.Context, options Options) (*WalletSession, error) {
 		if err == nil && s.publicHistory != nil {
 			public, e := s.publicHistory.Snapshot(ctx)
 			err = e
-			if err == nil && public.Generation != state.Scan.Generation {
+			if err == nil && !s.publicHistory.acceptsScan(state.Scan, public) {
 				state.Invalidated = true
 			}
 		}
@@ -153,8 +153,13 @@ func Connect(ctx context.Context, options Options) (*WalletSession, error) {
 			return 0, err
 		}
 		record, ok := state.Operations[e.ID()]
-		if !ok || state.Invalidated || record.WorkerID != e.WorkerID {
+		if !ok || state.Invalidated || record.ReconcileOnly || record.WorkerID != e.WorkerID {
 			return 0, errors.New("wallet submission authority changed")
+		}
+		if (state.Scan.hasCompactHistory() || e.PriorExternalized && len(e.Plan.Inputs) != 0) && e.Plan.Broadcaster != nil && e.Plan.Broadcaster.Request != nil && e.Plan.Broadcaster.RequestID == "" {
+			if err = s.checkSubmissionBranch(ctx, state, &e.Plan.Block); err != nil {
+				return 0, err
+			}
 		}
 		return state.Scan.Generation, nil
 	}

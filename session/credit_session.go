@@ -60,8 +60,17 @@ func (s *WalletSession) captureCreditSendGuard(ctx context.Context, id, worker s
 			return err
 		}
 		record, ok := current.PostpaidCredit.Operations[id]
-		if !ok || record.WorkerID != worker || current.Invalidated || current.Scan.Generation != generation {
+		if !ok || record.WorkerID != worker || record.ReconcileOnly || current.Invalidated || current.Scan.Generation != generation {
 			return errors.New("Credit wallet authority changed after freezing the request")
+		}
+		if current.Scan.hasCompactHistory() {
+			var prepared *protocolrpc.CanonicalBlock
+			if record.Preparation != nil {
+				prepared = &record.Preparation.Block
+			}
+			if err := s.checkSubmissionBranch(ctx, current, prepared); err != nil {
+				return err
+			}
 		}
 		if binding != nil {
 			if s.options.Provider != binding || binding.Epoch() != epoch {
@@ -81,6 +90,24 @@ type creditStoreAdapter struct{ session *WalletSession }
 
 func (a creditStoreAdapter) ObserveScopeWrites(string) func() bool {
 	return a.session.runtime.ObserveSendWrites()
+}
+
+// Retry validates the wallet branch only. The original frozen request
+// does not depend on fresh quote, allowance or first-send policy checks.
+func (a creditStoreAdapter) CheckCompactRetry(ctx context.Context, id string) error {
+	state, err := a.session.fencedSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	record, ok := state.PostpaidCredit.Operations[id]
+	if !ok || state.Invalidated || record.ReconcileOnly {
+		return errors.New("Credit submission authority changed before retry")
+	}
+	var prepared *protocolrpc.CanonicalBlock
+	if record.Preparation != nil {
+		prepared = &record.Preparation.Block
+	}
+	return a.session.checkSubmissionBranch(ctx, state, prepared)
 }
 
 func (a creditStoreAdapter) ReadSnapshot(ctx context.Context) (creditsession.State, error) {
@@ -124,6 +151,14 @@ func (a creditStoreAdapter) Update(ctx context.Context, change func(*creditsessi
 		}
 		if err := change(&next); err != nil {
 			return err
+		}
+		for _, op := range next.Operations {
+			if op.ReconcileOnly {
+				if err := restoreCreditReservations(&next); err != nil {
+					return err
+				}
+				break
+			}
 		}
 		next.Revision++
 		detached, err := creditsession.CloneState(next)

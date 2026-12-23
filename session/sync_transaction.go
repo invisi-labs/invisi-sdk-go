@@ -60,17 +60,74 @@ func (s *WalletSession) readTransaction(ctx context.Context, hash common.Hash, a
 	if e != nil {
 		return nil, nil, nil, e
 	}
-	return s.readPublicTransaction(ctx, PublicTransaction{Receipt: receipt, Header: header, Batch: batch}, anchor, resolver...)
+	return s.readPublicTransaction(ctx, PublicTransaction{Receipt: receipt, Header: header, Batch: batch}, anchor, nil, resolver...)
 }
 
-func (s *WalletSession) readPublicTransaction(ctx context.Context, tx PublicTransaction, anchor protocolrpc.CanonicalBlock, resolver ...walletResolver) ([]StoredNote, []creditsession.StoredState, []*authenticatedCreditDraw, error) {
-	receipt, header, batch := tx.Receipt, tx.Header, tx.Batch
-	hash := receipt.TxHash
-	logs := []types.Log{}
-	for _, l := range receipt.Logs {
-		if l != nil && l.Address == s.scope.ProtocolAddress {
+func (tx PublicTransaction) block() protocolrpc.CanonicalBlock {
+	if h := tx.Header; h != nil {
+		return protocolrpc.CanonicalBlock{Number: h.Number.Uint64(), Hash: h.Hash(), ParentHash: h.ParentHash, Timestamp: h.Time}
+	}
+	b := tx.Batch.Block
+	return protocolrpc.CanonicalBlock{Number: b.Number, Hash: b.Hash, ParentHash: b.ParentHash, Timestamp: b.Timestamp}
+}
+
+func (tx PublicTransaction) logs() []types.Log {
+	if tx.Receipt == nil {
+		return tx.Batch.Logs
+	}
+	logs := make([]types.Log, 0, len(tx.Receipt.Logs))
+	for _, l := range tx.Receipt.Logs {
+		if l != nil {
 			logs = append(logs, *l)
 		}
+	}
+	return logs
+}
+
+// The retained roots may all postdate a historical page. Bind the delivery
+// to its original source, but verify its path at the current chain observation.
+// The caller advances discovery only through the separately checked page end.
+func (s *WalletSession) compactMembership(ctx context.Context, input protocolrpc.MembershipInput, covered protocolrpc.CanonicalBlock, head *protocolrpc.CanonicalBlock) error {
+	if head == nil {
+		return ErrOnlineMembershipRequired
+	}
+	paths, err := s.rpc.GetEventMemberships(ctx, s.protocol.Context(), []protocolrpc.MembershipInput{input}, *head, covered.Number)
+	if err != nil {
+		return err
+	}
+	s.publicHistory.preparationCapture.record(paths[0])
+	return nil
+}
+
+func (s *WalletSession) readPublicTransaction(ctx context.Context, tx PublicTransaction, anchor protocolrpc.CanonicalBlock, head *protocolrpc.CanonicalBlock, resolver ...walletResolver) ([]StoredNote, []creditsession.StoredState, []*authenticatedCreditDraw, error) {
+	batch, block, logs := tx.Batch, tx.block(), tx.logs()
+	var hash common.Hash
+	if tx.Receipt != nil {
+		hash = tx.Receipt.TxHash
+	} else if len(logs) > 0 {
+		hash = logs[0].TxHash
+	}
+	if hash == (common.Hash{}) || block.Number > anchor.Number {
+		return nil, nil, nil, errors.New("invalid public transaction identity")
+	}
+	// Compact candidates reach this check only after successful local
+	// decryption. Bind their source block, then verify the actual tree path.
+	sourceChecked := false
+	verify := func(input protocolrpc.MembershipInput) error {
+		if tx.PositionValidated {
+			return nil
+		}
+		if tx.Receipt == nil && !sourceChecked {
+			if err := s.verifyCompactSource(ctx, block); err != nil {
+				return err
+			}
+			sourceChecked = true
+		}
+		if tx.Receipt == nil {
+			return s.compactMembership(ctx, input, anchor, head)
+		}
+		_, err := s.rpc.GetMembership(ctx, s.protocol.Context(), input, anchor)
+		return err
 	}
 	var e error
 	notes := []StoredNote{}
@@ -81,8 +138,11 @@ func (s *WalletSession) readPublicTransaction(ctx context.Context, tx PublicTran
 		return nil, nil, nil, e
 	}
 	for _, l := range logs {
+		if l.Address != s.scope.ProtocolAddress {
+			continue
+		}
 		if draw, e := filter.ParseCreditStateTransition(l); e == nil {
-			draws = append(draws, &authenticatedCreditDraw{draw, header.Time})
+			draws = append(draws, &authenticatedCreditDraw{draw, block.Timestamp})
 		}
 	}
 	for _, output := range batch.Outputs {
@@ -96,16 +156,14 @@ func (s *WalletSession) readPublicTransaction(ctx context.Context, tx PublicTran
 			return nil, nil, nil, e
 		}
 		if e == nil {
-			if !tx.PositionValidated {
-				if _, e = s.rpc.GetMembership(ctx, s.protocol.Context(), protocolrpc.MembershipInput{TreeID: output.TreeID, LeafIndex: output.LeafIndex, Commitment: output.Commitment}, anchor); e != nil {
-					return nil, nil, nil, e
-				}
+			if e = verify(protocolrpc.MembershipInput{TreeID: output.TreeID, LeafIndex: output.LeafIndex, Commitment: output.Commitment}); e != nil {
+				return nil, nil, nil, e
 			}
 			nf, e := s.wallet.ExportNullifier().ForNote(note)
 			if e != nil {
 				return nil, nil, nil, e
 			}
-			notes = append(notes, StoredNote{Note: note, Commitment: output.Commitment, Nullifier: nf, TreeID: output.TreeID, LeafIndex: output.LeafIndex, TransactionHash: hash, Block: &protocolrpc.CanonicalBlock{Number: header.Number.Uint64(), Hash: header.Hash(), ParentHash: header.ParentHash, Timestamp: header.Time}})
+			notes = append(notes, StoredNote{Note: note, Commitment: output.Commitment, Nullifier: nf, TreeID: output.TreeID, LeafIndex: output.LeafIndex, TransactionHash: hash, Block: &block})
 			continue
 		}
 	}
@@ -121,16 +179,14 @@ func (s *WalletSession) readPublicTransaction(ctx context.Context, tx PublicTran
 					}
 					return nil, nil, nil, e
 				}
-				if !tx.PositionValidated {
-					if _, e = s.rpc.GetMembership(ctx, s.protocol.Context(), protocolrpc.MembershipInput{TreeID: output.TreeID, LeafIndex: output.LeafIndex, Commitment: output.Commitment}, anchor); e != nil {
-						return nil, nil, nil, e
-					}
+				if e = verify(protocolrpc.MembershipInput{TreeID: output.TreeID, LeafIndex: output.LeafIndex, Commitment: output.Commitment}); e != nil {
+					return nil, nil, nil, e
 				}
 				nf, e := state.State.Nullifier()
 				if e != nil {
 					return nil, nil, nil, e
 				}
-				credits = append(credits, creditsession.StoredState{GrantStatus: 1, GrantStatusBlock: &protocolrpc.CanonicalBlock{Number: output.Block.Number, Hash: output.Block.Hash, ParentHash: output.Block.ParentHash, Timestamp: output.Block.Timestamp}, Delivery: state, Commitment: output.Commitment, Nullifier: common.Hash(nf.Bytes()), TreeID: output.TreeID, LeafIndex: uint16(output.LeafIndex), Role: role})
+				credits = append(credits, creditsession.StoredState{SourceBlock: &block, GrantStatus: 1, GrantStatusBlock: &protocolrpc.CanonicalBlock{Number: output.Block.Number, Hash: output.Block.Hash, ParentHash: output.Block.ParentHash, Timestamp: output.Block.Timestamp}, Delivery: state, Commitment: output.Commitment, Nullifier: common.Hash(nf.Bytes()), TreeID: output.TreeID, LeafIndex: uint16(output.LeafIndex), Role: role})
 			}
 		}
 	}

@@ -221,7 +221,23 @@ func TestSubmitActualHTTPAudit(t *testing.T) {
 			if audit.requests != 0 || relayAudit.requests != 1 || relayAudit.methods["broadcaster_getTransactionStatus"] != 1 {
 				t.Fatal("known-ID retry repeated validation or submission")
 			}
+			// The in-memory handle missed the acknowledgement, but the journal
+			// still has the ID. Only a status query is allowed.
 			op.plan.Broadcaster.RequestID = ""
+			audit.reset()
+			relayAudit.reset()
+			if _, err = counted.Submit(ctx, op); err != nil || audit.requests != 0 || relayAudit.requests != 1 || relayAudit.methods["broadcaster_getTransactionStatus"] != 1 {
+				t.Fatal("stale handle replayed a known request", err)
+			}
+			// Simulate an actual lost response in both copies of the journal.
+			if err = s.options.Store.Update(ctx, s.scope, func(v *WalletState) error {
+				record := v.Operations[op.ID()]
+				record.Plan, err = json.Marshal(op.plan)
+				v.Operations[op.ID()] = record
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
 			audit.reset()
 			relayAudit.reset()
 			start = time.Now()

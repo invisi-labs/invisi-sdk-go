@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math/big"
 
@@ -68,13 +69,34 @@ func (o *Operation) ExportBroadcasterIntent(ctx context.Context) ([]byte, error)
 }
 func (o *Operation) submitBroadcaster(ctx context.Context, c *broadcaster.Client) (broadcaster.Status, error) {
 	execution := o.execution()
-	state, err := o.session.options.Store.ReadSnapshot(ctx, o.session.scope)
+	state, err := o.session.fencedSnapshot(ctx)
 	if err != nil {
 		return broadcaster.Status{}, err
 	}
 	record, ok := state.Operations[o.plan.ID]
 	if !ok || state.Invalidated || record.WorkerID != o.workerID {
 		return broadcaster.Status{}, errors.New("stale operation worker")
+	}
+	// A stale handle may have missed the acknowledgement already stored
+	// by another call. The durable request ID always wins over a replay.
+	if record.Externalized && (o.plan.Broadcaster == nil || o.plan.Broadcaster.RequestID == "") {
+		var persisted struct{ Broadcaster *transaction.BroadcasterPlan }
+		if err := json.Unmarshal(record.Plan, &persisted); err != nil {
+			return broadcaster.Status{}, err
+		}
+		if saved := persisted.Broadcaster; saved != nil && saved.RequestID != "" {
+			if c == nil || saved.Configuration != c.Configuration() {
+				return broadcaster.Status{}, errors.New("use the originally selected broadcaster")
+			}
+			return c.Status(ctx, saved.RequestID)
+		}
+	}
+	if record.ReconcileOnly || record.TransactionHash != (common.Hash{}) {
+		saved := o.plan.Broadcaster
+		if c != nil && saved != nil && saved.Configuration == c.Configuration() && saved.RequestID != "" {
+			return c.Status(ctx, saved.RequestID)
+		}
+		return broadcaster.Status{}, errors.New("payment requires reconciliation")
 	}
 	execution.PriorExternalized = record.Externalized
 	result0, result1 := execution.SubmitViaBroadcaster(ctx, c)

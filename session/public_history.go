@@ -37,6 +37,8 @@ func (r PublicRetention) Defaults() PublicRetention {
 	return r
 }
 
+// A compact transaction contains a decoded Batch only. Receipt and Header
+// are populated exclusively by the receipt-backed discovery path.
 type PublicTransaction struct {
 	PositionValidated bool
 	Receipt           *types.Receipt
@@ -57,9 +59,12 @@ type PublicPageReference struct {
 }
 type PublicHistoryState struct {
 	KnownHead, IndexedHead *protocolrpc.CanonicalBlock
-	Revision, Generation   uint64
-	Coverage               []CoverageRange
-	Pages                  []PublicPageReference
+	// A distinct wire key ignores pre-upgrade FinalizedHead values inferred
+	// from event coverage, which carry no evidence of native finality.
+	FinalizedHead        *protocolrpc.CanonicalBlock `json:"VerifiedFinalizedHead,omitempty"`
+	Revision, Generation uint64
+	Coverage             []CoverageRange
+	Pages                []PublicPageReference
 }
 type PublicHistoryStore interface {
 	Read(context.Context, string) (PublicHistoryState, error)
@@ -153,12 +158,16 @@ func updatePublicHistory(ctx context.Context, store PublicHistoryStore, key stri
 }
 
 func PutPublicPage(ctx context.Context, s PublicHistoryStore, key string, p PublicPage, generation uint64) error {
+	return putPublicPage(ctx, s, key, p, generation, false)
+}
+
+func putPublicPage(ctx context.Context, s PublicHistoryStore, key string, p PublicPage, generation uint64, compact bool) error {
 	raw, e := json.Marshal(p)
 	if e != nil {
 		return e
 	}
 	r := s.Retention().Defaults()
-	if len(raw) > r.MaxPageBytes {
+	if !compact && len(raw) > r.MaxPageBytes {
 		return errors.New("public page exceeds byte limit; use a smaller range")
 	}
 	return updatePublicHistory(ctx, s, key, func(v *PublicHistoryState) error {
@@ -176,7 +185,12 @@ func PutPublicPage(ctx context.Context, s PublicHistoryStore, key string, p Publ
 				refs = append(refs, ref)
 			}
 		}
-		v.Pages = append(refs, PublicPageReference{p.Range, sha256.Sum256(raw), len(raw), raw})
+		// Reassembled blocks can exceed the retention budget. They still
+		// reach the current scan but must be downloaded again for offline reuse.
+		v.Pages = refs
+		if len(raw) <= r.MaxPageBytes {
+			v.Pages = append(refs, PublicPageReference{p.Range, sha256.Sum256(raw), len(raw), raw})
+		}
 		sort.Slice(v.Pages, func(i, j int) bool { return v.Pages[i].Range.ToBlock > v.Pages[j].Range.ToBlock })
 		bytes := 0
 		keep := 0
@@ -241,7 +255,17 @@ func retainedPublicPage(v PublicHistoryState, q BlockRange) (PublicPage, bool) {
 	return PublicPage{}, false
 }
 
+type HistoryMode string
+
+const (
+	CompactHistory HistoryMode = "compact"
+	ReceiptHistory HistoryMode = "receipts"
+)
+
 type PublicHistoryOptions struct {
+	// Mode defaults to CompactHistory for TrustedProvider and ReceiptHistory
+	// for independent providers. There is no fallback on a compact scan error.
+	Mode        HistoryMode
 	Store       PublicHistoryStore
 	Protocol    *chain.Protocol
 	Provider    sdk.Provider
@@ -267,12 +291,29 @@ func NewPublicHistory(o PublicHistoryOptions) (*PublicHistory, error) {
 	if o.Protocol == nil || o.Provider == nil || o.ProtocolRPC == nil {
 		return nil, errors.New("public history connections required")
 	}
+	if o.Mode == "" {
+		o.Mode = ReceiptHistory
+		if _, ok := o.Provider.(*protocolrpc.TrustedProvider); ok {
+			o.Mode = CompactHistory
+		}
+	}
+	if o.Mode != CompactHistory && o.Mode != ReceiptHistory {
+		return nil, errors.New("invalid history mode")
+	}
 	o.ProtocolRPC = o.ProtocolRPC.WithProvider(o.Provider)
 	if o.Store == nil {
 		o.Store = NewMemoryPublicHistoryStore(PublicRetention{})
 	}
 	d := o.Protocol.Deployment()
 	key := fmt.Sprintf("%d:%s:%s:%d", o.Protocol.Context().ChainID, d.Protocol.Address.Hex(), d.Protocol.RuntimeCodeHash.Hex(), d.Protocol.FromBlock)
+	if o.Mode == CompactHistory {
+		// Never satisfy receipt verification from a compact index cache.
+		raw, err := json.Marshal(d)
+		if err != nil {
+			return nil, err
+		}
+		key += fmt.Sprintf(":compact-v1:%x", sha256.Sum256(raw))
+	}
 	return &PublicHistory{options: o, key: key, gate: publicGate(o.Store), preparationCapture: &preparationCapture{paths: map[common.Hash]protocolrpc.Membership{}}}, nil
 }
 func (h *PublicHistory) Store() PublicHistoryStore { return h.options.Store }
@@ -293,6 +334,9 @@ func (h *PublicHistory) PruneBefore(ctx context.Context, block uint64) error {
 	})
 }
 func (h *PublicHistory) checkCanonical(ctx context.Context, v PublicHistoryState) error {
+	if h.options.Mode == CompactHistory {
+		return h.checkCompactCanonical(ctx, v)
+	}
 	for offset := 0; offset < len(v.Coverage); offset += 20 {
 		ranges := v.Coverage[offset:min(offset+20, len(v.Coverage))]
 		numbers := make([]*big.Int, len(ranges))
@@ -334,6 +378,7 @@ func (h *PublicHistory) rewindCanonicalHistory(ctx context.Context, generation u
 			return errors.New("public history generation changed")
 		}
 		s.Generation++
+		s.FinalizedHead = nil
 		s.Coverage = nil
 		s.Pages = nil
 		return nil
@@ -345,6 +390,9 @@ func (h *PublicHistory) rewindCanonicalHistory(ctx context.Context, generation u
 }
 
 func (h *PublicHistory) Page(ctx context.Context, q BlockRange, offline bool) (PublicPage, error) {
+	if h.options.Mode == CompactHistory {
+		return h.compactPage(ctx, q, offline)
+	}
 	// Downloads continue for other waiters after an individual subscriber cancels.
 	done := make(chan struct{})
 	var result PublicPage
