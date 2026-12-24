@@ -176,3 +176,47 @@ func AccountPriorityRanges(ranges []CoverageRange, pages []PublicPageReference, 
 	}
 	return out
 }
+
+// joinRecoveryWindows packs nearby historical holes into one sparse query.
+// Never join forward and backward ranges or infer coverage from this plan.
+func joinRecoveryWindows(windows iter.Seq2[BlockRange, string], span uint64) iter.Seq2[BlockRange, string] {
+	return func(yield func(BlockRange, string) bool) {
+		var pending BlockRange
+		have := false
+		for q, direction := range windows {
+			if have && direction == "backward" && q.ToBlock < pending.FromBlock && pending.ToBlock-q.FromBlock < span {
+				pending.FromBlock = q.FromBlock
+				continue
+			}
+			if have && !yield(pending, "backward") {
+				return
+			}
+			have = direction == "backward"
+			if have {
+				pending = q
+			} else if !yield(q, direction) {
+				return
+			}
+		}
+		if have {
+			yield(pending, "backward")
+		}
+	}
+}
+
+// Only the wallet's own committed intervals can suppress decryption. Leave
+// the shared page intact for other accounts and for Credit replay.
+func unscannedTransactions(txs []PublicTransaction, ranges []CoverageRange) []PublicTransaction {
+	if len(ranges) == 0 || len(txs) == 0 {
+		return txs
+	}
+	out := make([]PublicTransaction, 0, len(txs))
+	for _, tx := range txs {
+		n := tx.block().Number
+		i := sort.Search(len(ranges), func(i int) bool { return ranges[i].Block.Number >= n })
+		if i == len(ranges) || ranges[i].FromBlock > n {
+			out = append(out, tx)
+		}
+	}
+	return out
+}

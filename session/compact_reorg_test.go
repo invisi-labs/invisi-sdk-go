@@ -257,10 +257,10 @@ func TestCompactNeverTrustsUnverifiedStatusFinality(t *testing.T) {
 }
 
 func TestCompactReorgNeverResubmits(t *testing.T) {
-	for _, path := range []string{"rewind", "public-first", "state-refresh", "reset", "reset-skip-refresh", "offline-reset", "same-branch-reset", "before-retry-send", "disjoint-cache", "adjacent-cache", "adjacent-preparation"} {
+	for _, path := range []string{"rewind", "public-first", "state-refresh", "reset", "reset-inventory", "reset-skip-refresh", "offline-reset", "same-branch-reset", "before-retry-send", "disjoint-cache", "adjacent-cache", "adjacent-preparation"} {
 		t.Run(path, func(t *testing.T) {
 			t.Run("lost-ack", func(t *testing.T) { checkCompactSubmission(t, true, path) })
-			if path == "rewind" || path == "reset" {
+			if path == "rewind" || path == "reset" || path == "reset-inventory" {
 				t.Run("known-request", func(t *testing.T) { checkCompactSubmission(t, false, path) })
 			}
 		})
@@ -409,7 +409,7 @@ func checkCompactSubmission(t *testing.T, dropAck bool, path string) {
 		if err = PutPublicPage(ctx, h.options.Store, h.key, PublicPage{Range: BlockRange{1, 10}, Block: head}, 0); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = s.ScanHistory(ctx, wallet.DeliveryDecryptorFuncs{}, ScanOptions{Reset: true, SkipStateRefresh: path != "reset", Offline: path == "offline-reset"}); err != nil {
+		if _, err = s.ScanHistory(ctx, wallet.DeliveryDecryptorFuncs{}, ScanOptions{Reset: true, InventoryOnly: path == "reset-inventory", SkipStateRefresh: path != "reset" && path != "reset-inventory", Offline: path == "offline-reset"}); err != nil {
 			t.Fatal(err)
 		}
 		if path == "same-branch-reset" {

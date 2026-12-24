@@ -400,6 +400,9 @@ func (s *WalletSession) reconcileCompactBranch(ctx context.Context, before Walle
 				return before, err
 			}
 		}
+		if before.Scan.Generation != public.Generation || before.Invalidated || len(before.Scan.PendingBranch) > 0 {
+			before.Scan.Inventory = nil
+		}
 		before.Scan.Generation = public.Generation
 		before.Scan.VerifiedFinalizedHead = finalized
 		before.Scan.IndexedHead = higherCompactHead(before.Scan.IndexedHead, public.IndexedHead)
@@ -443,6 +446,7 @@ func rewindCompactWallet(v *WalletState, stable *protocolrpc.CanonicalBlock, pub
 	}
 	v.PreparationSnapshot = nil
 	v.CheckedThrough = nil
+	v.Scan.Inventory = nil
 	v.Invalidated = false
 	v.Scan.Coverage = stableCoverage(v.Scan.Coverage, stable)
 	v.Scan.Generation = public.Generation

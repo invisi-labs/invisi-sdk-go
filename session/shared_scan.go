@@ -17,6 +17,7 @@ import (
 )
 
 type PrivateScanState struct {
+	Inventory *CompactInventory `json:",omitempty"`
 	// This wallet may lag another wallet sharing the public history cache.
 	// Never apply another account's newer checkpoint to our unverified branch.
 	VerifiedFinalizedHead *protocolrpc.CanonicalBlock `json:",omitempty"`
@@ -81,6 +82,9 @@ type HistoryProgress struct {
 	Target           protocolrpc.CanonicalBlock
 }
 type ScanOptions struct {
+	// InventoryOnly enables incremental compact checks without preloading
+	// offline signing material. It does not relax payment preparation.
+	InventoryOnly                    bool
 	FromBlock, ToBlock               *uint64
 	PageSize                         uint64
 	Offline, Reset, SkipStateRefresh bool
@@ -298,6 +302,7 @@ func (h *PublicHistory) walkScanWindow(ctx context.Context, q BlockRange, offlin
 func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryptor, o ScanOptions, ticket *shieldPreparationAnchor, staged *stagedPublicPage) (RefreshResult, error) {
 	ctx = withScanStateCache(ctx)
 	var result RefreshResult
+	inventory := o.InventoryOnly && s.publicHistory.options.Mode == CompactHistory && !o.Offline && !o.SkipStateRefresh
 	if d == nil {
 		return result, errors.New("App delivery decryptor required")
 	}
@@ -461,7 +466,11 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 	resetRevision := state.Scan.ResetRevision
 	limit.generation = public.Generation
 	span := s.publicHistory.fetchSpan(size)
-	for q, direction := range historyWindows(state.Scan.Coverage, public.Pages, from, target.Number, span, s.publicHistory.options.Mode, false) {
+	windows := historyWindows(state.Scan.Coverage, public.Pages, from, target.Number, span, s.publicHistory.options.Mode, false)
+	if inventory {
+		windows = joinRecoveryWindows(windows, span)
+	}
+	for q, direction := range windows {
 		if e = ctx.Err(); e != nil {
 			return result, e
 		}
@@ -513,6 +522,9 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 					next.Scan.CreditReplayTarget = replayThrough
 					next.Scan.CreditReplayRevision++
 				}
+			}
+			if inventory && direction == "backward" {
+				page.Transactions = unscannedTransactions(page.Transactions, next.Scan.Coverage)
 			}
 			groups := [][]PublicTransaction{page.Transactions}
 			if o.Offline && s.publicHistory.options.Mode == CompactHistory {
@@ -622,25 +634,34 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 				}
 			}
 			next.Invalidated = len(next.Scan.PendingBranch) > 0
-			if !o.Offline && !o.SkipStateRefresh {
-				if e = s.checkKnownState(ctx, &next, *head); e != nil {
+			if inventory {
+				if e = s.checkCompactInventory(ctx, before, &next, page, *head); e != nil {
 					return e
+				}
+			} else {
+				next.Scan.Inventory = nil
+				if !o.Offline && !o.SkipStateRefresh {
+					if e = s.checkKnownState(ctx, &next, *head); e != nil {
+						return e
+					}
 				}
 			}
 			if e = restorePaymentReservations(&next); e != nil {
 				return e
 			}
 			if !o.Offline {
-				if next.Scan.Compact && page.Block != target {
+				if next.Scan.Compact && page.Block != target && !(inventory && page.Block == *head) {
 					if e = s.canonical(ctx, page.Block); e != nil {
 						return e
 					}
 				}
-				if e = s.canonical(ctx, target); e != nil {
-					if !next.Scan.Compact {
-						_ = s.invalidate(ctx)
+				if !inventory || target != *head {
+					if e = s.canonical(ctx, target); e != nil {
+						if !next.Scan.Compact {
+							_ = s.invalidate(ctx)
+						}
+						return e
 					}
-					return e
 				}
 			}
 			e = s.commitPrivateBatch(ctx, public.Generation, before.Revision, next)
@@ -689,7 +710,18 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 			return result, e
 		}
 		if !o.SkipStateRefresh {
-			if e = s.refreshState(ctx, StateRefreshOptions{}, ticket); e != nil {
+			if inventory {
+				current, err := s.options.Store.ReadSnapshot(ctx, s.scope)
+				if err != nil {
+					return result, err
+				}
+				// Pending operations still require the original read-only reconciliation.
+				// A poll without a new page cannot extend coverage by itself.
+				if current.Scan.Inventory != nil && current.CheckedThrough != nil && *current.CheckedThrough == *head && inventoryQuiet(current) {
+					return result, nil
+				}
+			}
+			if e = s.refreshState(ctx, StateRefreshOptions{InventoryOnly: inventory}, ticket); e != nil {
 				return result, e
 			}
 		}
