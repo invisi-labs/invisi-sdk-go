@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.14
+
+Upgrade all eight public modules and the private examples together to `v1.3.14`.
+
+- Scan compact events and reconcile wallet history across forks, retaining verified coverage and resuming missing ranges after cursor loss or reorgs.
+- Verify compact wallet inventory incrementally and coalesce history gaps to reduce repeated synchronization work.
+- Preserve pending payment claims and validate submission authority before handoff; cover branch changes, interrupted scans and payment recovery.
+- Preserve Core ABI, circuits, fee-lock model identifiers, authenticated resource pins and receiving-key format.
+
 ## 1.3.13
 
 IPP now ignores unknown response fields and exposes the optional `ipp.Merchant.LogoURL` field.
