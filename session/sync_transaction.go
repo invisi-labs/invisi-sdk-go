@@ -25,42 +25,50 @@ type authenticatedCreditDraw struct {
 }
 
 func (s *WalletSession) readTransaction(ctx context.Context, hash common.Hash, anchor protocolrpc.CanonicalBlock, resolver ...walletResolver) ([]StoredNote, []creditsession.StoredState, []*authenticatedCreditDraw, error) {
+	tx, err := s.loadPublicTransaction(ctx, hash, anchor)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return s.readPublicTransaction(ctx, tx, anchor, nil, resolver...)
+}
+
+func (s *WalletSession) loadPublicTransaction(ctx context.Context, hash common.Hash, anchor protocolrpc.CanonicalBlock) (PublicTransaction, error) {
 	receipt, e := s.options.Provider.TransactionReceipt(ctx, hash)
 	if e != nil {
-		return nil, nil, nil, e
+		return PublicTransaction{}, e
 	}
 	if receipt == nil || receipt.Status != types.ReceiptStatusSuccessful || receipt.TxHash != hash || receipt.BlockNumber == nil || !receipt.BlockNumber.IsUint64() || receipt.BlockNumber.Uint64() > anchor.Number {
-		return nil, nil, nil, errors.New("invalid candidate receipt")
+		return PublicTransaction{}, errors.New("invalid candidate receipt")
 	}
 	header, e := s.options.Provider.HeaderByNumber(ctx, receipt.BlockNumber)
 	if e != nil {
-		return nil, nil, nil, e
+		return PublicTransaction{}, e
 	}
 	if header == nil || header.Number == nil || header.Number.Cmp(receipt.BlockNumber) != 0 || header.Hash() != receipt.BlockHash {
-		return nil, nil, nil, errors.New("candidate receipt is not canonical")
+		return PublicTransaction{}, errors.New("candidate receipt is not canonical")
 	}
 	logs := []types.Log{}
 	for _, l := range receipt.Logs {
 		if l == nil {
-			return nil, nil, nil, errors.New("nil receipt log")
+			return PublicTransaction{}, errors.New("nil receipt log")
 		}
 		if l.Address != s.scope.ProtocolAddress {
 			continue
 		}
 		if l.Removed || l.TxHash != hash || l.BlockHash != receipt.BlockHash || l.BlockNumber != receipt.BlockNumber.Uint64() {
-			return nil, nil, nil, errors.New("invalid receipt log binding")
+			return PublicTransaction{}, errors.New("invalid receipt log binding")
 		}
 		logs = append(logs, *l)
 	}
 	decoder, e := receipts.NewDecoder(protocol.TransactionContext{ChainID: new(big.Int).SetUint64(s.scope.ChainID), ProtocolAddress: s.scope.ProtocolAddress})
 	if e != nil {
-		return nil, nil, nil, e
+		return PublicTransaction{}, e
 	}
 	batch, e := decoder.Decode(receipts.Block{Number: receipt.BlockNumber.Uint64(), Hash: receipt.BlockHash, ParentHash: header.ParentHash, Timestamp: header.Time}, logs)
 	if e != nil {
-		return nil, nil, nil, e
+		return PublicTransaction{}, e
 	}
-	return s.readPublicTransaction(ctx, PublicTransaction{Receipt: receipt, Header: header, Batch: batch}, anchor, nil, resolver...)
+	return PublicTransaction{Receipt: receipt, Header: header, Batch: batch}, nil
 }
 
 func (tx PublicTransaction) block() protocolrpc.CanonicalBlock {
@@ -100,6 +108,10 @@ func (s *WalletSession) compactMembership(ctx context.Context, input protocolrpc
 }
 
 func (s *WalletSession) readPublicTransaction(ctx context.Context, tx PublicTransaction, anchor protocolrpc.CanonicalBlock, head *protocolrpc.CanonicalBlock, resolver ...walletResolver) ([]StoredNote, []creditsession.StoredState, []*authenticatedCreditDraw, error) {
+	return s.readPageTransaction(ctx, tx, anchor, head, nil, resolver...)
+}
+
+func (s *WalletSession) readPageTransaction(ctx context.Context, tx PublicTransaction, anchor protocolrpc.CanonicalBlock, head *protocolrpc.CanonicalBlock, proofs *compactPageProofs, resolver ...walletResolver) ([]StoredNote, []creditsession.StoredState, []*authenticatedCreditDraw, error) {
 	batch, block, logs := tx.Batch, tx.block(), tx.logs()
 	var hash common.Hash
 	if tx.Receipt != nil {
@@ -116,6 +128,9 @@ func (s *WalletSession) readPublicTransaction(ctx context.Context, tx PublicTran
 	verify := func(input protocolrpc.MembershipInput) error {
 		if tx.PositionValidated {
 			return nil
+		}
+		if tx.Receipt == nil && proofs != nil {
+			return proofs.add(block, hash, input)
 		}
 		if tx.Receipt == nil && !sourceChecked {
 			if err := s.verifyCompactSource(ctx, block); err != nil {

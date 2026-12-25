@@ -116,6 +116,18 @@ func (s *WalletSession) GetHistoryPage(ctx context.Context, o HistoryPageOptions
 		return WalletHistoryPage{}, e
 	}
 	out := WalletHistoryPage{Items: []HistoryPageItem{}, NextCursor: p.NextCursor, Revision: p.Revision, CheckedThrough: summary.DiscoveryThrough, Invalidated: summary.Invalidated}
+	// Filter at the same revision as the underlying cursor. A page of
+	// only returned outputs may be empty and still have a continuation.
+	returned := map[common.Hash]common.Hash{}
+	if i := summary.Scan.Spends; kind == "notes" && i != nil && !summary.Invalidated {
+		for _, op := range i.Entries {
+			if i.owns(op.Fact) {
+				for _, c := range op.Fact.Outputs {
+					returned[c] = op.Fact.TransactionHash
+				}
+			}
+		}
+	}
 	for _, r := range p.Items {
 		canonical := "current"
 		if summary.Invalidated || r.Generation != summary.Scan.Generation {
@@ -134,6 +146,9 @@ func (s *WalletSession) GetHistoryPage(ctx context.Context, o HistoryPageOptions
 			return out, e
 		}
 		for _, entry := range h.Incoming {
+			if hash, ok := returned[entry.Commitment]; ok && hash == entry.TransactionHash {
+				continue
+			}
 			out.Items = append(out.Items, HistoryPageItem{Entry: entry, Archived: r.Archived, Canonical: canonical})
 		}
 		for _, entry := range h.Outgoing {

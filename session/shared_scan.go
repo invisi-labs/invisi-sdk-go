@@ -17,6 +17,7 @@ import (
 )
 
 type PrivateScanState struct {
+	Spends    *SpendIndex       `json:",omitempty"`
 	Inventory *CompactInventory `json:",omitempty"`
 	// This wallet may lag another wallet sharing the public history cache.
 	// Never apply another account's newer checkpoint to our unverified branch.
@@ -530,6 +531,7 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 			if o.Offline && s.publicHistory.options.Mode == CompactHistory {
 				groups = compactGroups(page.Transactions, size)
 			}
+			proofs := s.pageProofs()
 			for _, txs := range groups {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -553,7 +555,7 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 						}
 						return v, e
 					}
-					ns, cs, _, e := s.readPublicTransaction(ctx, tx, page.Block, head, wrapped)
+					ns, cs, _, e := s.readPageTransaction(ctx, tx, page.Block, head, proofs, wrapped)
 					if e != nil {
 						return e
 					}
@@ -578,6 +580,9 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 						next.PostpaidCredit.Grants[k] = c
 					}
 				}
+			}
+			if err := proofs.verify(ctx, s, page.Block, head); err != nil {
+				return err
 			}
 			if o.Offline && !resetPending && (s.publicHistory.options.Mode == CompactHistory || before.Scan.hasCompactHistory()) {
 				points, err := s.compactBranchPoints(ctx, &next)
@@ -644,6 +649,11 @@ func (s *WalletSession) scanHistory(ctx context.Context, d wallet.DeliveryDecryp
 					if e = s.checkKnownState(ctx, &next, *head); e != nil {
 						return e
 					}
+				}
+			}
+			if !o.Offline && !o.SkipStateRefresh {
+				if _, e = s.indexSpends(ctx, &next, page, true); e != nil {
+					return e
 				}
 			}
 			if e = restorePaymentReservations(&next); e != nil {

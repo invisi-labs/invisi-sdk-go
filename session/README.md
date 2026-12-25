@@ -24,6 +24,8 @@ managed, err := session.Connect(ctx, session.Options{
 
 `Connect` validates the pinned Protocol and RPC deployment before returning. Wallet contains only public material. Connect takes no wallet executor, viewing provider or authorization callback. Shared infrastructure contains no default signing authority. The geth signer and optional public-funding signer remain separate from private wallet authorization.
 
+Use `managed.PreviewTransferFee(ctx, request)` for transfers, batches and withdrawals, or `managed.PreviewShieldFee(ctx, request)` for Shield. Each returns a local gas estimate, a deadline, proof capacity and an unsigned intent for `relay.EstimateQuote(ctx, preview.Intent)`. A pinned compact history uses its TrustedProvider to check the selected notes. Repeated recipients share a lookup within one estimate. The preview creates no reservation or resumable operation. After confirmation, start a fresh `PrepareTransfer` or `PrepareShield` and use the normal authorization and submission flow.
+
 `pending, err := managed.Refresh(ctx, options)` stages a bounded public page without advancing private inventory. `pending.Decrypt(ctx, appDecryptor)` invokes the explicitly supplied `sdk.DeliveryDecryptor` and commits each validated account batch with its coverage. SDK validation binds plaintext to owner, token, deployment, commitment and Credit receiving keys. Concurrent application, stale pending revisions and reuse after success reject. See shared history below for ambiguity, resumption and current-state checks.
 
 Stored Credit records and history expose `GrantStatus`: 0 is unknown, 1 is active, and 2 is permanently disabled. `Revoked` means status 2 only. Unknown records remain visible but cannot be selected or newly reserved for draw/update. Canonical status observations retain their block; replaying older receipts preserves later scoped observations and permanent disables across successor commitments.
@@ -209,3 +211,13 @@ Credit scheduling supports create, update, draw and revoke. Low-level `credit/se
 ## Contributing
 
 See the [contribution guidelines](../README.md#contributing) for issues, pull requests, validation, and handling sensitive material.
+
+## Display balances and recover outgoing history
+
+Use `Balance(ctx, token).DisplayKnown` from the returned snapshot for display. It includes checked, unreserved notes and `PendingChange` and can be partial during discovery. An expected return is removed when the corresponding checked output takes its place or when the operation fails. A legacy archive without delivery evidence can omit pending change. Only `AvailableKnown` and the usual preparation checks apply to payments. An unresolved submission must be reconciled before any retry.
+
+`GetHistory` includes `RecoveredSpends` alongside the local `Outgoing` journal. A matching local payment takes precedence and returned outputs are excluded from incoming payments. `GetHistoryPage` pages stored records. Its outgoing cursor covers journals only. For a separate scan-derived view, `GetRecoveredSpends` returns all matched transaction and token pairs, including those covered by local journals. Do not add both projections together.
+
+All amounts are in base units. When ownership and public flows are complete, `Amounts.Payment` equals the inputs plus public funding less wallet returns and the protocol fee. The payment includes public withdrawals. Omit unavailable details when `Amounts` is nil. Private recipients cannot be inferred from a net amount. `GetSpendNetworkFee(ctx, row.TransactionHash, row.Block)` optionally checks the signed transaction and canonical receipt for the actual gas payer and native gas cost. Count that cost once per transaction, including for aggregates.
+
+When `RepairFrom` is present on an upgraded compact wallet, call `RecoverSpendHistory(ctx, cursor)` starting with that height. Continue with the returned height until nil, checking errors before advancing the cursor. Each call processes at most one page. It leaves discovery coverage and the payment journal intact. A revision conflict requires a fresh snapshot. Recovery never signs or submits a payment.

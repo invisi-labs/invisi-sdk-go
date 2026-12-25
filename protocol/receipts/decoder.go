@@ -436,7 +436,22 @@ func (d *Decoder) Decode(block Block, logs []types.Log) (batch Batch, err error)
 				return Batch{}, fmt.Errorf("Note operation hash mismatch: %v", e)
 			}
 		}
+		if len(p.Nullifiers) > 0 {
+			fact := NoteSpend{OperationID: key.id, TransactionHash: key.tx, Token: p.Token,
+				Payer: funding.Payer, Funding: funding.Amount, Recipient: p.WithdrawalAddress, Withdrawal: p.WithdrawalAmount,
+				Fee: p.FeeAmount, FeeRecipient: p.FeeRecipient}
+			for _, nf := range p.Nullifiers {
+				fact.Inputs = append(fact.Inputs, nf)
+			}
+			for _, c := range p.NoteCommitments {
+				fact.Outputs = append(fact.Outputs, c)
+			}
+			batch.Spends = append(batch.Spends, fact)
+		}
 	}
+	sort.Slice(batch.Spends, func(i, j int) bool {
+		return bytes.Compare(batch.Spends[i].OperationID[:], batch.Spends[j].OperationID[:]) < 0
+	})
 	members := map[operationKey]bool{}
 	for _, e := range events {
 		if e.name == "TransactAggregated" {

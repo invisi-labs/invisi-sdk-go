@@ -151,6 +151,13 @@ func (s *Runtime) frame(ctx context.Context, token common.Address, deadline uint
 	if e != nil {
 		return c, block, 0, e
 	}
+	// PreviewFeeFrame already validated the pinned deployment, token and
+	// inventory checkpoints together. persistPlan still checks the final hash.
+	if s.FeePreview != nil && s.FeePreview.Anchor != nil {
+		block = *s.FeePreview.Anchor
+		deadline, e = frameDeadline(&c, block.Timestamp, deadline, false)
+		return c, block, deadline, e
+	}
 	var head *types.Header
 	_, e = MapPreparation(ctx, 2, func(ctx context.Context, i int) (struct{}, error) {
 		if i == 0 {

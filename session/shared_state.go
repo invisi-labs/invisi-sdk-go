@@ -64,6 +64,15 @@ func (s *WalletSession) checkKnownState(ctx context.Context, v *WalletState, b p
 		}
 		jobs = append(jobs, read{nf: nf})
 	}
+	// Only the same pinned compact publisher may group spent reads.
+	trusted := s.trustedCompactProvider()
+	var batched []common.Hash
+	if len(jobs) > 1 && trusted != nil {
+		for _, job := range jobs {
+			batched = append(batched, job.nf)
+		}
+		jobs = jobs[:0]
+	}
 	for ns := range statuses {
 		if cache != nil {
 			if v, ok := cache.statuses[statusCheckKey{Block: b, Namespace: ns}]; ok {
@@ -94,7 +103,21 @@ func (s *WalletSession) checkKnownState(ctx context.Context, v *WalletState, b p
 	if e != nil {
 		return e
 	}
-	if e = s.canonical(ctx, b); e != nil {
+	if len(batched) != 0 {
+		// GetCompactSpent fences this block after all reads, including the
+		// credit status checks above. Cache nothing until the fence passes.
+		flags, err := trusted.GetCompactSpent(ctx, batched, b)
+		if err != nil {
+			return err
+		}
+		if err = s.captureCompactSpent(batched, flags); err != nil {
+			return err
+		}
+		for i, nf := range batched {
+			jobs = append(jobs, read{nf: nf})
+			values = append(values, value{spent: flags[i]})
+		}
+	} else if e = s.canonical(ctx, b); e != nil {
 		return e
 	}
 	if e = ctx.Err(); e != nil {
@@ -393,6 +416,7 @@ func (s *WalletSession) replayCreditPage(ctx context.Context, page PublicPage, r
 	for _, previous := range next.PostpaidCredit.Grants {
 		parents[previous.Nullifier] = append(parents[previous.Nullifier], previous)
 	}
+	proofs := s.pageProofs()
 	for _, tx := range page.Transactions {
 		block := tx.block()
 		for _, log := range tx.logs() {
@@ -410,7 +434,7 @@ func (s *WalletSession) replayCreditPage(ctx context.Context, page PublicPage, r
 					if _, ok := next.PostpaidCredit.Grants[key]; ok {
 						continue
 					}
-					if tx.Receipt == nil {
+					if tx.Receipt == nil && proofs == nil {
 						if e = s.verifyCompactSource(ctx, block); e != nil {
 							return e
 						}
@@ -420,7 +444,9 @@ func (s *WalletSession) replayCreditPage(ctx context.Context, page PublicPage, r
 						return e
 					}
 					input := protocolrpc.MembershipInput{TreeID: draw.OutputTreeId.Uint64(), LeafIndex: draw.CreditLeafIndices[j], Commitment: commitment}
-					if tx.Receipt == nil {
+					if tx.Receipt == nil && proofs != nil {
+						e = proofs.add(block, log.TxHash, input)
+					} else if tx.Receipt == nil {
 						e = s.compactMembership(ctx, input, page.Block, next.Scan.ChainHead)
 					} else {
 						_, e = s.rpc.GetMembership(ctx, s.protocol.Context(), input, target)
@@ -450,6 +476,9 @@ func (s *WalletSession) replayCreditPage(ctx context.Context, page PublicPage, r
 				}
 			}
 		}
+	}
+	if err := proofs.verify(ctx, s, page.Block, next.Scan.ChainHead); err != nil {
+		return err
 	}
 	next.Scan.CreditReplayCursor = end
 	if end == required && next.Scan.CreditReplayRevision == revision {

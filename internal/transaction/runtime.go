@@ -3,6 +3,7 @@ package transaction
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/invisi-labs/invisi-sdk-go/rpc/chain"
 
@@ -37,7 +38,16 @@ type ShieldPreparationReceipt struct {
 	Check func(context.Context, *Runtime) error
 }
 
+// FeePreviewReads is allocated for one detached, read-only estimate. Neither
+// the anchor nor recipient results are carried over to a real preparation.
+type FeePreviewReads struct {
+	Anchor      *protocolrpc.CanonicalBlock
+	Memberships func(context.Context, []NoteRecord, protocolrpc.CanonicalBlock) ([]protocolrpc.Membership, error)
+	recipients  sync.Map
+}
+
 type Runtime struct {
+	FeePreview *FeePreviewReads
 	// Only ResolveRuntime sets this after its live lookup. A restored snapshot
 	// supplies neither service provenance nor a native connection epoch.
 	serviceObservation *protocolrpc.DeploymentObservation

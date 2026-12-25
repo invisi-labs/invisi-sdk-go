@@ -13,6 +13,7 @@ import (
 	"github.com/invisi-labs/invisi-sdk-go/internal/storewatch"
 	transaction "github.com/invisi-labs/invisi-sdk-go/internal/transaction"
 	"github.com/invisi-labs/invisi-sdk-go/primitives"
+	"github.com/invisi-labs/invisi-sdk-go/protocol"
 	protocolrpc "github.com/invisi-labs/invisi-sdk-go/rpc"
 	sdk "github.com/invisi-labs/invisi-sdk-go/sdk"
 )
@@ -63,12 +64,15 @@ type IncomingHistoryEntry struct {
 }
 
 type WalletHistory struct {
-	Scope          WalletScope
-	Revision       uint64
-	CheckedThrough *protocolrpc.CanonicalBlock
-	Invalidated    bool
-	Outgoing       []OutgoingHistoryEntry
-	Incoming       []IncomingHistoryEntry
+	// RecoveredSpends supplements Outgoing only when no local journal covers the transaction and token.
+	RecoveredSpends []RecoveredSpend
+	RepairFrom      *uint64
+	Scope           WalletScope
+	Revision        uint64
+	CheckedThrough  *protocolrpc.CanonicalBlock
+	Invalidated     bool
+	Outgoing        []OutgoingHistoryEntry
+	Incoming        []IncomingHistoryEntry
 }
 
 // GetHistory returns detached snapshots. Reconciliation progress is not discovery coverage.
@@ -96,6 +100,13 @@ func walletHistoryFromState(state WalletState, scope WalletScope, filterToken bo
 		anchor := *state.DiscoveryThrough
 		result.CheckedThrough = &anchor
 	}
+	spends, err := projectSpends(state, scope, filterToken, tokenFilter)
+	if err != nil {
+		return WalletHistory{}, err
+	}
+	result.RepairFrom = spends.RepairFrom
+	local := map[spendKey]bool{}
+	change := map[common.Hash]bool{}
 	for _, record := range state.Operations {
 		var plan transaction.Plan
 		if err := json.Unmarshal(record.Plan, &plan); err != nil {
@@ -104,22 +115,50 @@ func walletHistoryFromState(state WalletState, scope WalletScope, filterToken bo
 		if filterToken && plan.Context.TokenAddress != tokenFilter {
 			continue
 		}
+		hash := record.TransactionHash
+		// A broadcaster response may be lost before the journal learns the
+		// transaction hash. Correlate by the exact frozen operation, never
+		// by amount, sender or time. Do not change the journal's status.
+		if hash == (common.Hash{}) && record.Externalized && state.Scan.Spends != nil && len(plan.Params.Nullifiers) > 0 && plan.Params.Deadline != nil {
+			if id, e := protocol.NoteOperationID(plan.Context, 1, plan.Params, plan.Deliveries, plan.Funding); e == nil {
+				if op, ok := state.Scan.Spends.Entries[id]; ok && op.Fact.Token == plan.Context.TokenAddress && state.Scan.Spends.owns(op.Fact) {
+					hash = op.Fact.TransactionHash
+				}
+			}
+		}
+		if hash != (common.Hash{}) {
+			local[spendKey{hash, plan.Context.TokenAddress}] = true
+		}
 		operation := &Operation{plan: plan, status: record.Status}
 		preview := operation.Preview()
 		entry := OutgoingHistoryEntry{
 			ID: record.ID, Kind: preview.Kind, Status: record.Status, TokenAddress: plan.Context.TokenAddress,
-			TransactionHash: record.TransactionHash, Deadline: plan.Deadline, PreparedAt: plan.Block,
+			TransactionHash: hash, Deadline: plan.Deadline, PreparedAt: plan.Block,
 			Permissions: preview.Permissions, InputCount: preview.InputCount,
 			Funding:           HistoryFunding{Payer: preview.FundingPayer, Amount: preview.FundingAmount, Authorization: plan.FundingMode},
 			WithdrawalAddress: preview.WithdrawalAddress, WithdrawalAmount: preview.WithdrawalAmount,
 			Outputs: []HistoryOutput{},
 		}
 		for _, output := range plan.Outputs {
+			if output.Change && output.Commitment != (common.Hash{}) {
+				change[output.Commitment] = true
+			}
 			entry.Outputs = append(entry.Outputs, HistoryOutput{To: output.Address, Amount: new(big.Int).Set(output.Amount), Payload: outputPayload(output), Change: output.Change})
 		}
 		result.Outgoing = append(result.Outgoing, entry)
 	}
+	for _, spend := range spends.RecoveredSpends {
+		if !local[spendKey{spend.TransactionHash, spend.TokenAddress}] {
+			result.RecoveredSpends = append(result.RecoveredSpends, spend)
+			for _, id := range spend.OwnedOutputs {
+				change[id] = true
+			}
+		}
+	}
 	for _, record := range state.Notes {
+		if change[record.Commitment] {
+			continue
+		}
 		token := common.BigToAddress(primitives.ElementToBigInt(record.Note.TokenAddress))
 		if filterToken && token != tokenFilter {
 			continue

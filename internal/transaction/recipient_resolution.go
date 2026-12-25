@@ -3,6 +3,7 @@ package transaction
 import (
 	"context"
 	"errors"
+	"sync"
 
 	registryrpc "github.com/invisi-labs/invisi-sdk-go/rpc"
 
@@ -19,6 +20,20 @@ func (s *Runtime) ResolveRecipient(ctx context.Context, address string) (primiti
 }
 
 func (s *Runtime) ResolveWithLookup(ctx context.Context, address string, mode string) (primitives.ReceivingAddress, error) {
+	if s.FeePreview == nil {
+		return s.resolveAddress(ctx, address, mode)
+	}
+	if mode == "" {
+		mode = "protocol-rpc"
+	}
+	load := sync.OnceValues(func() (primitives.ReceivingAddress, error) {
+		return s.resolveAddress(ctx, address, mode)
+	})
+	shared, _ := s.FeePreview.recipients.LoadOrStore([2]string{address, mode}, load)
+	return shared.(func() (primitives.ReceivingAddress, error))()
+}
+
+func (s *Runtime) resolveAddress(ctx context.Context, address, mode string) (primitives.ReceivingAddress, error) {
 	decoded, err := primitives.DecodeAddress(address)
 	if err != nil {
 		return primitives.ReceivingAddress{}, &InvisiError{Code: InvalidRecipient, Address: address, Field: "to", Cause: err}
@@ -29,8 +44,10 @@ func (s *Runtime) ResolveWithLookup(ctx context.Context, address string, mode st
 	lookupFailure := func(err error) (primitives.ReceivingAddress, error) {
 		return primitives.ReceivingAddress{}, &InvisiError{Code: RecipientLookupFailed, Address: address, Field: "to", Cause: err}
 	}
-	if err = s.Protocol.ValidateDeployment(ctx, s.Options.Provider); err != nil {
-		return lookupFailure(err)
+	if s.FeePreview == nil || s.FeePreview.Anchor == nil {
+		if err = s.Protocol.ValidateDeployment(ctx, s.Options.Provider); err != nil {
+			return lookupFailure(err)
+		}
 	}
 	deployment := s.Protocol.Deployment()
 	if deployment.Registry == nil {

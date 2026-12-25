@@ -67,6 +67,16 @@ func (s *Runtime) SelectInputs(ctx context.Context, token common.Address, amount
 	if sum.Cmp(amount) < 0 || (len(selected) > 0 && len(inputs) != len(selected)) {
 		return nil, nil, errors.New("insufficient available known notes")
 	}
+	if s.FeePreview != nil && s.FeePreview.Memberships != nil {
+		memberships, e = s.FeePreview.Memberships(ctx, inputs, block)
+		if e != nil {
+			return nil, nil, e
+		}
+		if len(memberships) != len(inputs) {
+			return nil, nil, errors.New("incomplete preview memberships")
+		}
+		return inputs, memberships, nil
+	}
 	if s.Snapshot == nil {
 		contract, err := contracts.NewInvisiCoreCaller(s.Scope.ProtocolAddress, s.Options.Provider)
 		if err != nil {

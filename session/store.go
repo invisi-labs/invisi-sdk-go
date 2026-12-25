@@ -33,6 +33,9 @@ type OperationRecord struct {
 }
 
 type WalletState struct {
+	// PendingChanges keeps display-only change through journal archival.
+	// A nil index denotes an older snapshot without delivery tracking.
+	PendingChanges map[string]*pendingChange
 	// ReversibleResults indexes journal outcomes above the wallet's own
 	// finalized checkpoint, including outcomes in cold storage. A nil slice
 	// denotes a legacy snapshot whose archives have not been indexed yet.

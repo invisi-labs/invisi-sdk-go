@@ -98,6 +98,7 @@ func TestCurrentCreditNativeLifecycle(t *testing.T) {
 			if e != nil || len(data) < 4 {
 				t.Fatal("current Credit calldata", e)
 			}
+			p.SetChainTimestampReader(func(context.Context) (uint64, error) { return c.Timestamp, nil })
 			status, e := client.Submit(ctx, p)
 			if e != nil || status.State != "submitted" {
 				t.Fatal("current Credit broadcaster submission", e)

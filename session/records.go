@@ -182,6 +182,7 @@ func (v WalletState) hasArchivedJournals() bool {
 // operations. Rewinds stage all journals, so their replacement index is
 // complete. Other writes may prune only at the wallet's own finality.
 func (v *WalletState) IndexJournalResults() {
+	v.indexPendingChange()
 	rewinding := v.Revision != 0 && v.Scan.RewindRevision == v.Revision
 	if !rewinding && v.ReversibleResults == nil && v.hasArchivedJournals() {
 		// A legacy archive needs a revision-checked read before it can be
@@ -268,7 +269,8 @@ func PrepareRecordMetadata(v *WalletState) error {
 	if v.Records.Version != 1 || len(v.Records.IndexSecret) != 32 || v.Records.Active == nil || v.Records.Counts == nil {
 		return errors.New("invalid wallet record metadata")
 	}
-	return nil
+	_, err := v.retainSpentInputs()
+	return err
 }
 
 type JournalRestorer interface {

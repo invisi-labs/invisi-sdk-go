@@ -2,6 +2,7 @@ package receipts
 
 import (
 	"encoding/json"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -61,7 +62,19 @@ type Event struct {
 	LogIndex        uint            `json:"logIndex"`
 	Data            json.RawMessage `json:"data"`
 }
+
+// NoteSpend binds public flows to one operation, even in an aggregated transaction.
+// It contains no wallet-specific ownership information.
+type NoteSpend struct {
+	OperationID, TransactionHash          common.Hash
+	Token, Payer, Recipient, FeeRecipient common.Address
+	Funding, Withdrawal, Fee              *big.Int
+	Inputs, Outputs                       []common.Hash
+}
+
 type Batch struct {
+	// Derived from Logs during decoding. Retained pages keep their original wire format.
+	Spends           []NoteSpend   `json:"-"`
 	Block            Block         `json:"block"`
 	Logs             []types.Log   `json:"logs"`
 	Events           []Event       `json:"events"`

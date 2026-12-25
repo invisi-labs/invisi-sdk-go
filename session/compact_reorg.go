@@ -447,6 +447,7 @@ func rewindCompactWallet(v *WalletState, stable *protocolrpc.CanonicalBlock, pub
 	v.PreparationSnapshot = nil
 	v.CheckedThrough = nil
 	v.Scan.Inventory = nil
+	rewindSpends(v, stable)
 	v.Invalidated = false
 	v.Scan.Coverage = stableCoverage(v.Scan.Coverage, stable)
 	v.Scan.Generation = public.Generation

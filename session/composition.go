@@ -36,6 +36,7 @@ type sessionOptions struct {
 	FundingSigner sdk.FundingSigner
 }
 type WalletSession struct {
+	previewPaths       *preparationCapture
 	shieldPreparations *shieldPreparationState
 	publicHistory      *PublicHistory
 	history            *sessionNotifications
@@ -86,7 +87,7 @@ func Connect(ctx context.Context, options Options) (*WalletSession, error) {
 	if e != nil {
 		return nil, e
 	}
-	s := &WalletSession{shieldPreparations: new(shieldPreparationState), history: newSessionNotifications(), refreshGate: make(chan struct{}, 1), sends: &sessionSendState{sending: map[string]bool{}}, options: sessionOptions{options.Invisi.GetInfrastructure(), options.Store, options.Signer, options.FundingSigner}, wallet: runtime.Wallet, protocol: options.Protocol, scope: runtime.Scope, rpc: runtime.RPC, runtime: runtime}
+	s := &WalletSession{previewPaths: &preparationCapture{paths: map[common.Hash]protocolrpc.Membership{}}, shieldPreparations: new(shieldPreparationState), history: newSessionNotifications(), refreshGate: make(chan struct{}, 1), sends: &sessionSendState{sending: map[string]bool{}}, options: sessionOptions{options.Invisi.GetInfrastructure(), options.Store, options.Signer, options.FundingSigner}, wallet: runtime.Wallet, protocol: options.Protocol, scope: runtime.Scope, rpc: runtime.RPC, runtime: runtime}
 	s.publicHistory = options.PublicHistory
 	if s.publicHistory == nil {
 		s.publicHistory, e = sharedPublicHistory(options.Invisi, options.Protocol)

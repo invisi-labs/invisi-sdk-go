@@ -146,6 +146,16 @@ Deployment discovery alone does not authorize this mode. Every response checks
 API `v1`, Protocol version `1`, and the complete pinned deployment. Calls are
 fresh requests, with no provider cache.
 
+Compact discovery groups owned paths when the reader and the index share
+the same pinned client or a `WithProvider` derivative. `GetEventMemberships`
+selects one root per tree across up to 256 inputs, sends at most 20
+`invisi_getMembership` calls per HTTP batch and checks each proof and all
+canonical anchors before returning. `TrustedProvider.GetCompactSpent` reads
+consumption flags in groups of at most 20 at the same numeric block and
+checks its live header before returning. A failed batch returns no partial
+results. Other clients, including clients with the same URL, and ordinary
+`GetMemberships` retain independent reads.
+
 Wire method: `invisi_readChainState`, one object parameter. `kind` is `header`,
 `code`, `call`, `receipt`, or `transaction`. Optional fields are `block` (`latest`,
 `safe`, `finalized`, or a canonical hex quantity), `address`, `from`, `data` (hex),

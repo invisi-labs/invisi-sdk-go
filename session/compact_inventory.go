@@ -129,7 +129,11 @@ func (s *WalletSession) checkCompactInventory(ctx context.Context, before Wallet
 		}
 	}
 	if !extend {
-		if err := s.protocol.ValidateDeployment(ctx, s.options.Provider); err != nil {
+		if trusted := s.trustedCompactProvider(); trusted != nil {
+			if err := trusted.ValidateCompactDeployment(ctx, s.protocol.Deployment(), head); err != nil {
+				return err
+			}
+		} else if err := s.protocol.ValidateDeployment(ctx, s.options.Provider); err != nil {
 			return err
 		}
 	}

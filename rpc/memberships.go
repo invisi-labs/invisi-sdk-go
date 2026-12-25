@@ -2,7 +2,9 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"math/big"
 	"sort"
 	"sync"
 
@@ -74,6 +76,8 @@ func (c *ProtocolRpcClient) getMemberships(ctx context.Context, scope Deployment
 			g.root = &root
 		}
 	}
+	trusted, _ := c.provider.(*TrustedProvider)
+	compact := minIndexed != nil && trusted.TrustsCompactEvents(c)
 	rootLimit := block
 	if minIndexed != nil {
 		target, err := c.GetEventsTarget(ctx, scope, block.Number)
@@ -87,8 +91,12 @@ func (c *ProtocolRpcClient) getMemberships(ctx context.Context, scope Deployment
 	} else if _, err = c.GetIndexedHead(ctx, scope); err != nil {
 		return nil, err
 	}
-	if _, err = c.canonical(ctx, block); err != nil {
-		return nil, err
+	// GetEventsTarget already authenticated rootLimit. Reuse that exact
+	// observation only within this call and re-read all anchors after proofs.
+	if !compact || rootLimit != block {
+		if _, err = c.canonical(ctx, block); err != nil {
+			return nil, err
+		}
 	}
 	for _, g := range groups {
 		roots, err := c.membershipRoots(ctx, scope, g.tree)
@@ -106,8 +114,10 @@ func (c *ProtocolRpcClient) getMemberships(ctx context.Context, scope Deployment
 			if _, err = primitives.HexToElement(root.Root.Hex()); err != nil {
 				return nil, err
 			}
-			if _, err = c.canonical(ctx, root.Block); err != nil {
-				return nil, err
+			if !compact || (root.Block != rootLimit && root.Block != block) {
+				if _, err = c.canonical(ctx, root.Block); err != nil {
+					return nil, err
+				}
 			}
 			known, e := c.knownRoot(ctx, scope, g.tree, root.Root, block)
 			if e != nil {
@@ -123,36 +133,19 @@ func (c *ProtocolRpcClient) getMemberships(ctx context.Context, scope Deployment
 			return nil, errors.New("no chain-known indexed membership root")
 		}
 	}
-	results := make([]Membership, len(inputs))
-	failures := make([]error, len(inputs))
-	var mu sync.Mutex
-	next := 0
-	var workers sync.WaitGroup
-	for range min(4, len(inputs)) {
-		workers.Go(func() {
-			for {
-				mu.Lock()
-				i := next
-				next++
-				mu.Unlock()
-				if i >= len(inputs) {
-					return
-				}
-				if e := ctx.Err(); e != nil {
-					failures[i] = e
-					continue
-				}
-				input := inputs[i]
-				selected := byTree[input.TreeID].selected
-				results[i], failures[i] = c.membershipPath(ctx, scope, input, selected, block)
-			}
-		})
+
+	roots := make(map[uint64]rootAnchor, len(groups))
+	for _, g := range groups {
+		roots[g.tree] = g.selected
 	}
-	workers.Wait()
-	for _, e := range failures {
-		if e != nil {
-			return nil, e
-		}
+	var results []Membership
+	if compact && len(inputs) > 1 {
+		results, err = c.compactPaths(ctx, scope, inputs, roots, block)
+	} else {
+		results, err = c.individualPaths(ctx, scope, inputs, roots, block)
+	}
+	if err != nil {
+		return nil, err
 	}
 	// A batch shares root evidence across paths. Recheck every distinct numeric
 	// root anchor before publishing that shared evidence, not just the target.
@@ -172,13 +165,29 @@ func (c *ProtocolRpcClient) getMemberships(ctx context.Context, scope Deployment
 		}
 	}
 	sort.Slice(numbers, func(i, j int) bool { return numbers[i] < numbers[j] })
-	for _, number := range numbers {
-		if _, err = c.canonical(ctx, anchors[number]); err != nil {
+
+	numbers = append(numbers, block.Number)
+	if compact && len(numbers) > 1 {
+		heights := make([]*big.Int, len(numbers))
+		for i, n := range numbers {
+			heights[i] = new(big.Int).SetUint64(n)
+		}
+		headers, err := trusted.CanonicalHeadersByNumber(ctx, heights)
+		if err != nil {
 			return nil, err
 		}
-	}
-	if _, err = c.canonical(ctx, block); err != nil {
-		return nil, err
+		for i, h := range headers {
+			want := anchors[numbers[i]]
+			if h.Hash() != want.Hash || h.ParentHash != want.ParentHash || h.Time != want.Timestamp {
+				return nil, errors.New("compact membership anchor changed")
+			}
+		}
+	} else {
+		for _, number := range numbers {
+			if _, err = c.canonical(ctx, anchors[number]); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, err
@@ -208,17 +217,84 @@ func (c *ProtocolRpcClient) membershipRoots(ctx context.Context, scope Deploymen
 	return roots, nil
 }
 
-func (c *ProtocolRpcClient) membershipPath(ctx context.Context, scope DeploymentContext, input MembershipInput, selected rootAnchor, block CanonicalBlock) (Membership, error) {
-	var response struct {
-		Anchor     rootAnchor    `json:"anchor"`
-		LeafIndex  uint32        `json:"leafIndex"`
-		Commitment common.Hash   `json:"commitment"`
-		Path       []common.Hash `json:"siblings"`
+func (c *ProtocolRpcClient) individualPaths(ctx context.Context, scope DeploymentContext, inputs []MembershipInput, roots map[uint64]rootAnchor, block CanonicalBlock) ([]Membership, error) {
+	results := make([]Membership, len(inputs))
+	failures := make([]error, len(inputs))
+	var mu sync.Mutex
+	next := 0
+	var workers sync.WaitGroup
+	for range min(4, len(inputs)) {
+		workers.Go(func() {
+			for {
+				mu.Lock()
+				i := next
+				next++
+				mu.Unlock()
+				if i >= len(inputs) {
+					return
+				}
+				if e := ctx.Err(); e != nil {
+					failures[i] = e
+					continue
+				}
+				input := inputs[i]
+				results[i], failures[i] = c.membershipPath(ctx, scope, input, roots[input.TreeID], block)
+			}
+		})
 	}
+	workers.Wait()
+	for _, e := range failures {
+		if e != nil {
+			return nil, e
+		}
+	}
+	return results, nil
+}
+
+func (c *ProtocolRpcClient) compactPaths(ctx context.Context, scope DeploymentContext, inputs []MembershipInput, roots map[uint64]rootAnchor, block CanonicalBlock) ([]Membership, error) {
+	results := make([]Membership, len(inputs))
+	for start := 0; start < len(inputs); start += maxBatchCalls {
+		end := min(start+maxBatchCalls, len(inputs))
+		params := make([]any, end-start)
+		for i, input := range inputs[start:end] {
+			params[i] = []any{input.TreeID, input.LeafIndex, roots[input.TreeID].Root}
+		}
+		rows, err := c.callBatch(ctx, scope.ChainID, "invisi_getMembership", params)
+		if err != nil {
+			return nil, err
+		}
+		for i, raw := range rows {
+			var response membershipResponse
+			if err := json.Unmarshal(raw, &response); err != nil {
+				return nil, err
+			}
+			in := inputs[start+i]
+			results[start+i], err = verifyMembership(response, in, roots[in.TreeID], block)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return results, nil
+}
+
+type membershipResponse struct {
+	Anchor     rootAnchor    `json:"anchor"`
+	LeafIndex  *uint32       `json:"leafIndex"`
+	Commitment common.Hash   `json:"commitment"`
+	Path       []common.Hash `json:"siblings"`
+}
+
+func (c *ProtocolRpcClient) membershipPath(ctx context.Context, scope DeploymentContext, input MembershipInput, selected rootAnchor, block CanonicalBlock) (Membership, error) {
+	var response membershipResponse
 	if err := c.call(ctx, scope.ChainID, "invisi_getMembership", []any{input.TreeID, input.LeafIndex, selected.Root}, &response); err != nil {
 		return Membership{}, err
 	}
-	if response.Anchor != selected || response.LeafIndex != input.LeafIndex || response.Commitment != input.Commitment || len(response.Path) != primitives.TreeDepth {
+	return verifyMembership(response, input, selected, block)
+}
+
+func verifyMembership(response membershipResponse, input MembershipInput, selected rootAnchor, block CanonicalBlock) (Membership, error) {
+	if response.Anchor != selected || response.LeafIndex == nil || *response.LeafIndex != input.LeafIndex || response.Commitment != input.Commitment || len(response.Path) != primitives.TreeDepth {
 		return Membership{}, errors.New("RPC membership binding mismatch")
 	}
 	current, err := primitives.HexToElement(input.Commitment.Hex())
