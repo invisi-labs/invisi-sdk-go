@@ -258,6 +258,14 @@ body. Missing, duplicate, empty or link-only entries fail validation before
 publication. Historical entries are retained locally; a release body includes only
 its matching version. Release retries update the same body from the same source.
 
+For first-time direct registration, use `preview, estimate, err := registry.PreviewDirect(ctx, wallet)`.
+A deployment-pinned TrustedProvider reads one header and one nonce for the estimate.
+Other providers use independent chain checks. Use the estimate only for simulation.
+Immediately before signing, call `op, call, err := preview.RestoreAndExport(ctx, independentRegistry)`
+with the same deployment and an independent chain provider. A successful export
+consumes that preview. Persist submission state before sending the call once.
+Never prepare another submission while an earlier result is uncertain.
+
 After broadcasting an address registration, call `TrackTransaction` and persist
 the tracked operation's `ConfirmationSnapshot` as JSON. On restart, load it
 as `sdk.RegistrationSnapshot` and call

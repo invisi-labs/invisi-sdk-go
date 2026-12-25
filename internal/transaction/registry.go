@@ -6,11 +6,10 @@ import (
 	"math/big"
 	"sync"
 
-	registryrpc "github.com/invisi-labs/invisi-sdk-go/rpc"
-
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/signer/core/apitypes"
 
 	"github.com/invisi-labs/invisi-sdk-go/primitives"
@@ -24,6 +23,7 @@ type AddressRegistry struct {
 	deployment      protocolrpc.ContractDeployment
 	provider        Provider
 	protocolAddress common.Address
+	pins            protocolrpc.ProtocolDeployment
 }
 
 func NewAddressRegistry(pool *Protocol, provider Provider) (*AddressRegistry, error) {
@@ -32,10 +32,14 @@ func NewAddressRegistry(pool *Protocol, provider Provider) (*AddressRegistry, er
 	}
 	d := pool.Deployment()
 	chain, _ := d.ChainNumber()
-	return &AddressRegistry{context: protocol.RegistryContext{ChainID: chain, RegistryAddress: d.Registry.Address}, deployment: *d.Registry, provider: provider, protocolAddress: d.Protocol.Address}, nil
+	return &AddressRegistry{context: protocol.RegistryContext{ChainID: chain, RegistryAddress: d.Registry.Address}, deployment: *d.Registry, provider: provider, protocolAddress: d.Protocol.Address, pins: d}, nil
 }
 
 func (r *AddressRegistry) ValidateDeployment(ctx context.Context) error {
+	return r.validateDeploymentAt(ctx, nil)
+}
+
+func (r *AddressRegistry) validateDeploymentAt(ctx context.Context, block *big.Int) error {
 	chain, e := r.provider.ChainID(ctx)
 	if e != nil {
 		return e
@@ -43,7 +47,7 @@ func (r *AddressRegistry) ValidateDeployment(ctx context.Context) error {
 	if chain == nil || chain.Cmp(r.context.ChainID) != 0 {
 		return errors.New("registry chain mismatch")
 	}
-	code, e := r.provider.CodeAt(ctx, r.deployment.Address, nil)
+	code, e := r.provider.CodeAt(ctx, r.deployment.Address, block)
 	if e != nil {
 		return e
 	}
@@ -54,7 +58,7 @@ func (r *AddressRegistry) ValidateDeployment(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
-	selected, e := caller.AddressRegistry(&bind.CallOpts{Context: ctx})
+	selected, e := caller.AddressRegistry(&bind.CallOpts{Context: ctx, BlockNumber: block})
 	if e != nil {
 		return e
 	}
@@ -62,6 +66,38 @@ func (r *AddressRegistry) ValidateDeployment(ctx context.Context) error {
 		return errors.New("registry differs from immutable protocol binding")
 	}
 	return nil
+}
+
+// registrationHead fixes all reads for this check to one height.
+func (r *AddressRegistry) registrationHead(ctx context.Context, independent bool) (*types.Header, error) {
+	head, err := r.provider.HeaderByNumber(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if head == nil || head.Number == nil || !head.Number.IsUint64() {
+		return nil, errors.New("latest block unavailable")
+	}
+	head = types.CopyHeader(head)
+	if head.Number.Uint64() < r.deployment.FromBlock || head.Number.Uint64() < r.pins.Protocol.FromBlock {
+		return nil, errors.New("registry before deployment")
+	}
+	if independent {
+		if err := r.validateDeploymentAt(ctx, head.Number); err != nil {
+			return nil, err
+		}
+	}
+	return head, nil
+}
+
+func (r *AddressRegistry) checkCanonical(ctx context.Context, head *types.Header) error {
+	canonical, err := r.provider.HeaderByNumber(ctx, head.Number)
+	if err != nil {
+		return err
+	}
+	if canonical == nil || canonical.Number == nil || canonical.Number.Cmp(head.Number) != 0 || canonical.Hash() != head.Hash() {
+		return errors.New("registration read block is not canonical")
+	}
+	return ctx.Err()
 }
 
 func (r *AddressRegistry) Resolve(ctx context.Context, address string) (string, error) {
@@ -73,7 +109,7 @@ func (r *AddressRegistry) Resolve(ctx context.Context, address string) (string, 
 		if e != nil {
 			return nil, e
 		}
-		return registryrpc.CreateRegistryReceivingKeyLookup(caller, &bind.CallOpts{Context: ctx})(identity)
+		return protocolrpc.CreateRegistryReceivingKeyLookup(caller, &bind.CallOpts{Context: ctx})(identity)
 	})
 	if e != nil {
 		return "", e
@@ -114,21 +150,22 @@ type RegistrationOperation struct {
 
 func (r *AddressRegistry) PrepareRegistration(ctx context.Context, options RegistrationPreparation) (operation *RegistrationOperation, failure error) {
 	defer func() { failure = WrapPreparation("prepareRegistration", failure) }()
+	return r.prepareRegistration(ctx, options, false)
+}
+
+func (r *AddressRegistry) prepareRegistration(ctx context.Context, options RegistrationPreparation, trustedPreview bool) (*RegistrationOperation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if options.Wallet == nil {
 		return nil, errors.New("wallet required")
-	}
-	if e := r.ValidateDeployment(ctx); e != nil {
-		return nil, e
 	}
 	if options.Wallet.receivingKeys == nil || len(options.Wallet.receivingKeys.ViewingPublicKey) != 33 || len(options.Wallet.receivingKeys.ClueKey) != 32 {
 		return nil, errors.New("complete receiving keys required")
 	}
-	head, e := r.provider.HeaderByNumber(ctx, nil)
+	head, e := r.registrationHead(ctx, !trustedPreview)
 	if e != nil {
 		return nil, e
-	}
-	if head == nil || head.Number == nil || !head.Number.IsUint64() {
-		return nil, errors.New("latest block unavailable")
 	}
 	deadline := options.Deadline
 	if deadline == 0 {
@@ -147,19 +184,27 @@ func (r *AddressRegistry) PrepareRegistration(ctx context.Context, options Regis
 	identityField := primitives.BigIntToElement(options.Wallet.ownerAddress.Big())
 	identity := identityField.Bytes()
 	opts := &bind.CallOpts{Context: ctx, BlockNumber: head.Number}
-	registered, e := caller.IsRegistered(opts, identity)
-	if e != nil {
-		return nil, e
-	}
-	if registered != options.Update {
-		if options.Update {
-			return nil, errors.New("wallet is not registered")
+	if !trustedPreview {
+		registered, e := caller.IsRegistered(opts, identity)
+		if e != nil {
+			return nil, e
 		}
-		return nil, errors.New("wallet is already registered; prepare an update")
+		if registered != options.Update {
+			if options.Update {
+				return nil, errors.New("wallet is not registered")
+			}
+			return nil, errors.New("wallet is already registered; prepare an update")
+		}
 	}
 	nonce, e := caller.NonceOf(opts, identity)
 	if e != nil {
 		return nil, e
+	}
+	if !options.Update && nonce != 0 {
+		return nil, errors.New("wallet is already registered; prepare an update")
+	}
+	if options.Update && nonce == 0 {
+		return nil, errors.New("wallet is not registered")
 	}
 	var clue [32]byte
 	copy(clue[:], options.Wallet.receivingKeys.ClueKey)
@@ -169,9 +214,11 @@ func (r *AddressRegistry) PrepareRegistration(ctx context.Context, options Regis
 	if _, e = protocol.RegistrationTypedData(context, registration, protocol.RegistrationOptions{Update: options.Update}); e != nil {
 		return nil, e
 	}
-	operation = &RegistrationOperation{lifecycle: &TransactionLifecycle{}, registry: r, wallet: options.Wallet, options: options, registration: registration, context: context, status: "prepared"}
-	if _, err := operation.currentContext(ctx); err != nil {
-		return nil, err
+	operation := &RegistrationOperation{lifecycle: &TransactionLifecycle{}, registry: r, wallet: options.Wallet, options: options, registration: registration, context: context, status: "prepared"}
+	if !trustedPreview {
+		if err := r.checkCanonical(ctx, head); err != nil {
+			return nil, err
+		}
 	}
 	return operation, nil
 }

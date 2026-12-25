@@ -19,8 +19,11 @@ func (o *RegistrationOperation) trackInternal(ctx context.Context, hash common.H
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if hash == (common.Hash{}) || (o.status != "ready" && o.status != "uncertain") {
+	if hash == (common.Hash{}) || (o.status != "ready" && o.status != "exported" && o.status != "uncertain") {
 		return nil, errors.New("ready registration and transaction hash required")
+	}
+	if o.transactionHash != (common.Hash{}) && o.transactionHash != hash {
+		return nil, errors.New("registration transaction already tracked")
 	}
 	o.transactionHash, o.status = hash, "uncertain"
 	o.receiptBlock = nil

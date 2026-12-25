@@ -47,15 +47,9 @@ func (o *RegistrationOperation) ExportTransaction(ctx context.Context) (Transact
 // currentContext rejects a stale signature before signing or exporting it.
 func (o *RegistrationOperation) currentContext(ctx context.Context) (protocol.RegistryContext, error) {
 	current := o.context
-	if err := o.registry.ValidateDeployment(ctx); err != nil {
-		return current, err
-	}
-	head, err := o.registry.provider.HeaderByNumber(ctx, nil)
+	head, err := o.registry.registrationHead(ctx, true)
 	if err != nil {
 		return current, err
-	}
-	if head == nil || head.Number == nil || !head.Number.IsUint64() {
-		return current, errors.New("latest block unavailable")
 	}
 	if head.Time > o.registration.Deadline {
 		return current, errors.New("registration expired")
@@ -71,12 +65,8 @@ func (o *RegistrationOperation) currentContext(ctx context.Context) (protocol.Re
 	if nonce != o.registration.Nonce {
 		return current, errors.New("registry nonce changed; prepare again")
 	}
-	canonical, err := o.registry.provider.HeaderByNumber(ctx, head.Number)
-	if err != nil {
+	if err := o.registry.checkCanonical(ctx, head); err != nil {
 		return current, err
-	}
-	if canonical == nil || canonical.Number == nil || canonical.Number.Cmp(head.Number) != 0 || canonical.Hash() != head.Hash() {
-		return current, errors.New("registration read block is not canonical")
 	}
 	current.Now = new(big.Int).SetUint64(head.Time)
 	return current, nil

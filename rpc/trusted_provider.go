@@ -38,6 +38,14 @@ func NewTrustedProvider(client *ProtocolRpcClient, scope DeploymentContext) (*Tr
 	return &TrustedProvider{client: client, scope: scope, deployment: d}, nil
 }
 
+// PinnedDeployment returns a defensive copy of the exact deployment this service authenticates.
+func (p *TrustedProvider) PinnedDeployment() ProtocolDeployment {
+	if p == nil {
+		return ProtocolDeployment{}
+	}
+	return cloneDeployment(p.deployment)
+}
+
 type trustedRequest struct {
 	Kind            string         `json:"kind"`
 	Block           string         `json:"block,omitempty"`
