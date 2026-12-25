@@ -377,3 +377,131 @@ func TestRecoverSpendHistoryRepairsArchivedWithdrawal(t *testing.T) {
 		t.Fatal("projection altered payment state", err)
 	}
 }
+
+func TestPublicFundingRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		mixed, shield, foreign     bool
+		funding, payment, returned int64
+		incoming                   int
+	}{
+		{"public transfer", false, false, false, 100, 12, 86, 0},
+		{"mixed transfer", true, false, false, 5, 17, 86, 1},
+		{"shield", false, true, false, 88, 86, 0, 1},
+		{"another payer", false, false, true, 100, 0, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, v, page, f := spendFixture(t)
+			if !tc.mixed {
+				for c, n := range v.Notes {
+					if n.Spent {
+						delete(v.Notes, c)
+					}
+				}
+				f.Inputs = nil
+				f.PublicTransfer = !tc.shield
+			}
+			f.Payer = s.scope.OwnerAddress
+			if tc.foreign {
+				f.Payer[0] ^= 1
+			}
+			f.Funding = big.NewInt(tc.funding)
+			page.Transactions[0].Batch.Spends = []receipts.NoteSpend{f}
+			page.Transactions[0].Batch.Nullifiers = f.Inputs
+			before, _ := json.Marshal(v.Notes)
+			for n := 0; n < 2; n++ {
+				changed, e := s.indexSpends(t.Context(), &v, page, true)
+				if e != nil || changed != (n == 0 && !tc.foreign) {
+					t.Fatal("scan", changed, e)
+				}
+			}
+			h, e := walletHistoryFromState(v, s.scope, false, common.Address{})
+			if e != nil || len(h.Incoming) != tc.incoming || len(h.Outgoing) != 0 {
+				t.Fatal(h, e)
+			}
+			if tc.foreign {
+				if len(h.RecoveredSpends) != 0 {
+					t.Fatal(h)
+				}
+				return
+			}
+			if len(h.RecoveredSpends) != 1 {
+				t.Fatal(h)
+			}
+			r := h.RecoveredSpends[0]
+			if r.Amounts == nil || r.Amounts.Payment.Int64() != tc.payment || r.Returned.Int64() != tc.returned || r.Amounts.Fee.Int64() != 2 || r.Amounts.Funding.Int64() != tc.funding {
+				t.Fatal(r, r.Amounts)
+			}
+			plan, err := json.Marshal(transaction.Plan{Kind: "transfer", Context: protocol.TransactionContext{TokenAddress: f.Token}, Funding: protocol.FundingParams{Amount: f.Funding}, Outputs: []transaction.PreparedOutput{{Commitment: f.Outputs[0], Amount: big.NewInt(86), Change: !tc.shield}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v.Operations["pending"] = OperationRecord{ID: "pending", Externalized: true, Status: "uncertain", Plan: plan}
+			h, e = walletHistoryFromState(v, s.scope, false, common.Address{})
+			after, _ := json.Marshal(v.Notes)
+			if e != nil || len(h.RecoveredSpends) != 0 || len(h.Outgoing) != 1 || len(h.Incoming) != tc.incoming || string(before) != string(after) || v.Operations["pending"].Status != "uncertain" {
+				t.Fatal("journal overlap", h, e)
+			}
+			rewindSpends(&v, nil)
+			if len(v.Scan.Spends.Entries) != 0 {
+				t.Fatal("orphaned spend retained")
+			}
+		})
+	}
+}
+
+// Older retained pages omit the derived spend list. Rebuild a public transfer
+// from the exact operation logs with no wallet nullifiers and no local journal.
+func TestPublicFundingRetainedPage(t *testing.T) {
+	s, v, page, f := spendFixture(t)
+	v.Notes = nil
+	b := page.Block
+	scope := protocol.TransactionContext{ChainID: new(big.Int).SetUint64(s.scope.ChainID), ProtocolAddress: s.scope.ProtocolAddress}
+	params := protocol.CrossTreeTransactParams{Token: f.Token, WithdrawalAmount: big.NewInt(98), WithdrawalAddress: common.Address{1}, Deadline: big.NewInt(400), FeeRecipient: f.FeeRecipient, FeeAmount: f.Fee}
+	funding := protocol.FundingParams{Payer: s.scope.OwnerAddress, Amount: big.NewInt(100)}
+	id, err := protocol.NoteOperationID(scope, 1, params, nil, funding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abi, err := protocol.ProtocolABI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs []types.Log
+	add := func(name string, recipient common.Address, args ...any) {
+		event := abi.Events[name]
+		data, e := event.Inputs.NonIndexed().Pack(args...)
+		if e != nil {
+			t.Fatal(e)
+		}
+		topics := []common.Hash{event.ID, id, common.BytesToHash(f.Token.Bytes())}
+		if recipient != (common.Address{}) {
+			topics = append(topics, common.BytesToHash(recipient.Bytes()))
+		}
+		logs = append(logs, types.Log{Address: scope.ProtocolAddress, Topics: topics, Data: data, BlockNumber: b.Number, BlockHash: b.Hash, TxHash: f.TransactionHash, Index: uint(len(logs))})
+	}
+	add("NoteOperation", common.Address{}, uint8(1), new(big.Int), params.Deadline, f.FeeRecipient, f.Fee)
+	add("PublicDeposit", funding.Payer, funding.Amount)
+	add("PublicWithdrawal", params.WithdrawalAddress, params.WithdrawalAmount)
+	d, err := receipts.NewDecoder(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := d.Decode(page.Transactions[0].Batch.Block, logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch.Spends = nil
+	page.Transactions[0].Batch = batch
+	if changed, err := s.indexSpends(t.Context(), &v, page, true); err != nil || !changed {
+		t.Fatal(changed, err)
+	}
+	h, err := walletHistoryFromState(v, s.scope, false, common.Address{})
+	if err != nil || len(h.RecoveredSpends) != 1 || h.RecoveredSpends[0].Amounts.Payment.Int64() != 98 || h.RecoveredSpends[0].Amounts.Funding.Int64() != 100 {
+		t.Fatal(h, err)
+	}
+	batch.Logs[1].Topics[3] = common.Hash{31: 42}
+	if _, err := s.indexSpends(t.Context(), &v, page, true); err == nil {
+		t.Fatal("accepted modified payer")
+	}
+}

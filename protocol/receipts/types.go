@@ -70,6 +70,8 @@ type NoteSpend struct {
 	Token, Payer, Recipient, FeeRecipient common.Address
 	Funding, Withdrawal, Fee              *big.Int
 	Inputs, Outputs                       []common.Hash
+	// Distinguishes public-funded transfers from shields without private inputs.
+	PublicTransfer bool `json:",omitempty"`
 }
 
 type Batch struct {

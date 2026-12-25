@@ -116,8 +116,11 @@ func projectSpends(v WalletState, scope WalletScope, filter bool, token common.A
 			debit.Add(debit, amount)
 			matched = append(matched, SpendInput{n.Commitment, amount})
 		}
-		if len(matched) == 0 {
+		if len(matched) == 0 && (len(f.Inputs) > 0 || !fundedBy(f, scope.OwnerAddress)) {
 			continue
+		}
+		if id != f.OperationID || f.TransactionHash == (common.Hash{}) {
+			return h, errors.New("inconsistent recovered operation")
 		}
 		key := spendKey{f.TransactionHash, f.Token}
 		row := rows[key]
@@ -131,21 +134,24 @@ func projectSpends(v WalletState, scope WalletScope, filter bool, token common.A
 		}
 		row.Debited.Add(row.Debited, debit)
 		returned := new(big.Int)
-		for _, c := range f.Outputs {
-			if uncertain[c] {
-				row.Amounts = nil
+		// A shield delivers a new incoming note, not returned change.
+		if len(f.Inputs) > 0 || f.PublicTransfer {
+			for _, c := range f.Outputs {
+				if uncertain[c] {
+					row.Amounts = nil
+				}
+				n, ok := v.Notes[c]
+				if !ok {
+					continue
+				}
+				if outputs[c] || n.Commitment != c || n.TransactionHash != f.TransactionHash || n.Block == nil || n.Block.Number != op.Block.Number || n.Block.Hash != op.Block.Hash || f.Token.Big().Cmp(primitives.ElementToBigInt(n.Note.TokenAddress)) != 0 {
+					row.Amounts = nil
+					continue
+				}
+				outputs[c] = true
+				returned.Add(returned, primitives.ElementToBigInt(n.Note.Amount))
+				row.OwnedOutputs = append(row.OwnedOutputs, c)
 			}
-			n, ok := v.Notes[c]
-			if !ok {
-				continue
-			}
-			if outputs[c] || n.Commitment != c || n.TransactionHash != f.TransactionHash || n.Block == nil || n.Block.Number != op.Block.Number || n.Block.Hash != op.Block.Hash || f.Token.Big().Cmp(primitives.ElementToBigInt(n.Note.TokenAddress)) != 0 {
-				row.Amounts = nil
-				continue
-			}
-			outputs[c] = true
-			returned.Add(returned, primitives.ElementToBigInt(n.Note.Amount))
-			row.OwnedOutputs = append(row.OwnedOutputs, c)
 		}
 		row.Returned.Add(row.Returned, returned)
 		if row.Amounts == nil || len(matched) != len(f.Inputs) || f.Funding == nil || f.Fee == nil || f.Withdrawal == nil || (f.Funding.Sign() > 0 && f.Payer != scope.OwnerAddress) {
@@ -171,6 +177,9 @@ func projectSpends(v WalletState, scope WalletScope, filter bool, token common.A
 		}
 	}
 	for _, r := range rows {
+		if r.Debited.Sign() == 0 && r.Amounts == nil {
+			continue
+		}
 		h.RecoveredSpends = append(h.RecoveredSpends, *r)
 	}
 	slices.SortFunc(h.RecoveredSpends, func(a, b RecoveredSpend) int {

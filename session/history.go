@@ -106,6 +106,7 @@ func walletHistoryFromState(state WalletState, scope WalletScope, filterToken bo
 	}
 	result.RepairFrom = spends.RepairFrom
 	local := map[spendKey]bool{}
+	pendingOutputs := map[common.Hash]common.Address{}
 	change := map[common.Hash]bool{}
 	for _, record := range state.Operations {
 		var plan transaction.Plan
@@ -119,9 +120,9 @@ func walletHistoryFromState(state WalletState, scope WalletScope, filterToken bo
 		// A broadcaster response may be lost before the journal learns the
 		// transaction hash. Correlate by the exact frozen operation, never
 		// by amount, sender or time. Do not change the journal's status.
-		if hash == (common.Hash{}) && record.Externalized && state.Scan.Spends != nil && len(plan.Params.Nullifiers) > 0 && plan.Params.Deadline != nil {
+		if hash == (common.Hash{}) && record.Externalized && state.Scan.Spends != nil && plan.Params.Deadline != nil {
 			if id, e := protocol.NoteOperationID(plan.Context, 1, plan.Params, plan.Deliveries, plan.Funding); e == nil {
-				if op, ok := state.Scan.Spends.Entries[id]; ok && op.Fact.Token == plan.Context.TokenAddress && state.Scan.Spends.owns(op.Fact) {
+				if op, ok := state.Scan.Spends.Entries[id]; ok && op.Fact.Token == plan.Context.TokenAddress && state.Scan.Spends.owns(op.Fact, scope.OwnerAddress) {
 					hash = op.Fact.TransactionHash
 				}
 			}
@@ -140,6 +141,9 @@ func walletHistoryFromState(state WalletState, scope WalletScope, filterToken bo
 			Outputs: []HistoryOutput{},
 		}
 		for _, output := range plan.Outputs {
+			if hash == (common.Hash{}) && record.Externalized && output.Commitment != (common.Hash{}) {
+				pendingOutputs[output.Commitment] = plan.Context.TokenAddress
+			}
 			if output.Change && output.Commitment != (common.Hash{}) {
 				change[output.Commitment] = true
 			}
@@ -147,12 +151,24 @@ func walletHistoryFromState(state WalletState, scope WalletScope, filterToken bo
 		}
 		result.Outgoing = append(result.Outgoing, entry)
 	}
+	// An externalized plan can also match by its exact output commitment
+	// when the submitted operation ID was not retained.
+	if len(pendingOutputs) > 0 && state.Scan.Spends != nil {
+		for _, op := range state.Scan.Spends.Entries {
+			for _, c := range op.Fact.Outputs {
+				if token, ok := pendingOutputs[c]; ok && token == op.Fact.Token {
+					local[spendKey{op.Fact.TransactionHash, token}] = true
+					break
+				}
+			}
+		}
+	}
 	for _, spend := range spends.RecoveredSpends {
 		if !local[spendKey{spend.TransactionHash, spend.TokenAddress}] {
 			result.RecoveredSpends = append(result.RecoveredSpends, spend)
-			for _, id := range spend.OwnedOutputs {
-				change[id] = true
-			}
+		}
+		for _, id := range spend.OwnedOutputs {
+			change[id] = true
 		}
 	}
 	for _, record := range state.Notes {

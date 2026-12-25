@@ -436,8 +436,8 @@ func (d *Decoder) Decode(block Block, logs []types.Log) (batch Batch, err error)
 				return Batch{}, fmt.Errorf("Note operation hash mismatch: %v", e)
 			}
 		}
-		if len(p.Nullifiers) > 0 {
-			fact := NoteSpend{OperationID: key.id, TransactionHash: key.tx, Token: p.Token,
+		if len(p.Nullifiers) > 0 || funding.Amount.Sign() > 0 {
+			fact := NoteSpend{PublicTransfer: len(p.Nullifiers) == 0 && kind == 1, OperationID: key.id, TransactionHash: key.tx, Token: p.Token,
 				Payer: funding.Payer, Funding: funding.Amount, Recipient: p.WithdrawalAddress, Withdrawal: p.WithdrawalAmount,
 				Fee: p.FeeAmount, FeeRecipient: p.FeeRecipient}
 			for _, nf := range p.Nullifiers {

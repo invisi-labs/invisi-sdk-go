@@ -121,7 +121,7 @@ func (s *WalletSession) GetHistoryPage(ctx context.Context, o HistoryPageOptions
 	returned := map[common.Hash]common.Hash{}
 	if i := summary.Scan.Spends; kind == "notes" && i != nil && !summary.Invalidated {
 		for _, op := range i.Entries {
-			if i.owns(op.Fact) {
+			if i.ownsInputs(op.Fact) || op.Fact.PublicTransfer && fundedBy(op.Fact, s.scope.OwnerAddress) {
 				for _, c := range op.Fact.Outputs {
 					returned[c] = op.Fact.TransactionHash
 				}

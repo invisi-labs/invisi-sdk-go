@@ -38,6 +38,9 @@ func TestNoteOutputsOpaqueApplicationFrames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(batch.Spends) != 1 || !batch.Spends[0].PublicTransfer || batch.Spends[0].Payer != (common.Address{2}) || batch.Spends[0].Funding.Cmp(big.NewInt(1)) != 0 || len(batch.Spends[0].Outputs) != 3 {
+		t.Fatalf("missing public funding: %+v", batch.Spends)
+	}
 	if len(batch.Outputs) != 3 {
 		t.Fatal("lost output")
 	}

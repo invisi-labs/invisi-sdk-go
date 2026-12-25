@@ -24,7 +24,15 @@ type IndexedSpend struct {
 	Fact  receipts.NoteSpend
 }
 
-func (i *SpendIndex) owns(f receipts.NoteSpend) bool {
+func fundedBy(f receipts.NoteSpend, owner common.Address) bool {
+	return owner != (common.Address{}) && f.Payer == owner && f.Funding != nil && f.Funding.Sign() > 0
+}
+
+func (i *SpendIndex) owns(f receipts.NoteSpend, owner common.Address) bool {
+	return fundedBy(f, owner) || i.ownsInputs(f)
+}
+
+func (i *SpendIndex) ownsInputs(f receipts.NoteSpend) bool {
 	return slices.ContainsFunc(f.Inputs, func(nf common.Hash) bool { _, ok := i.KnownSpent[nf]; return ok })
 }
 
@@ -52,7 +60,7 @@ func rewindSpends(v *WalletState, stable *protocolrpc.CanonicalBlock) {
 // the same operation ID and aggregate checks as newly downloaded pages.
 func (s *WalletSession) spendFacts(tx PublicTransaction) ([]receipts.NoteSpend, error) {
 	b := tx.Batch
-	if len(b.Spends) != 0 || len(b.Nullifiers) == 0 {
+	if len(b.Spends) != 0 || len(b.Logs) == 0 && len(b.Nullifiers) == 0 {
 		return b.Spends, nil
 	}
 	d, err := receipts.NewDecoder(protocol.TransactionContext{ChainID: new(big.Int).SetUint64(s.scope.ChainID), ProtocolAddress: s.scope.ProtocolAddress})
@@ -130,7 +138,8 @@ func (s *WalletSession) indexSpends(ctx context.Context, v *WalletState, page Pu
 		b := tx.block()
 		gap := !retainedAt(v.DiscoveryThrough, &b)
 		hint := trusted && scanning && gap && len(i.Entries) < maxReverseSpends
-		if !hint && !i.owns(receipts.NoteSpend{Inputs: tx.Batch.Nullifiers}) {
+		if !hint && len(tx.Batch.Spends) == 0 && !i.ownsInputs(receipts.NoteSpend{Inputs: tx.Batch.Nullifiers}) &&
+			!slices.ContainsFunc(tx.Batch.Events, func(e receipts.Event) bool { return e.Name == "PublicDeposit" }) && len(tx.Batch.Events) > 0 {
 			continue
 		}
 		facts, err := s.spendFacts(tx)
@@ -139,8 +148,8 @@ func (s *WalletSession) indexSpends(ctx context.Context, v *WalletState, page Pu
 		}
 		var verified *PublicTransaction
 		for _, fact := range facts {
-			owned := i.owns(fact)
-			if !owned && (!hint || len(i.Entries) >= maxReverseSpends) {
+			owned := i.owns(fact, s.scope.OwnerAddress)
+			if !owned && (len(fact.Inputs) == 0 || !hint || len(i.Entries) >= maxReverseSpends) {
 				continue
 			}
 			op := IndexedSpend{Block: b, Fact: fact}
@@ -168,7 +177,7 @@ func (s *WalletSession) indexSpends(ctx context.Context, v *WalletState, page Pu
 	}
 	if v.DiscoveryThrough != nil {
 		for id, op := range i.Entries {
-			if op.Block.Number <= v.DiscoveryThrough.Number && !i.owns(op.Fact) {
+			if op.Block.Number <= v.DiscoveryThrough.Number && !i.owns(op.Fact, s.scope.OwnerAddress) {
 				delete(i.Entries, id)
 				changed = true
 			}
