@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.16
+
+Upgrade all eight public modules and the private examples together from `v1.3.14` to `v1.3.16`.
+
+- Batch trusted wallet synchronization and preview fees before submitting transactions.
+- Recover private spends and pending change, including across SQLite restarts.
+- Recover public and mixed funding from operation deposits and avoid duplicate journal entries.
+- Preview direct registration against pinned registry state and validate a single independent export.
+
 ## 1.3.14
 
 Upgrade all eight public modules and the private examples together to `v1.3.14`.
